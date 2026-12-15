@@ -505,6 +505,11 @@ IP=$(external_ip "$NEW_INSTANCE")
 expect "$(containers "$NEW_INSTANCE")" "backup bitwarden countryblock ddns fail2ban proxy watchtower " "caddy: the seven containers run and cloudflared is gone"
 if seeded_ok "$NEW_INSTANCE"; then seeded=yes; else seeded=no; fi
 expect "$seeded" yes "caddy: the vault still holds the seeded account"
+expect "$(on_q "$NEW_INSTANCE" 'docker exec backup cut -d. -f1,2 /etc/alpine-release')" 3.25 "alpine325: backup runs Alpine 3.25"
+expect "$(on_q "$NEW_INSTANCE" 'docker exec countryblock cut -d. -f1,2 /etc/alpine-release')" 3.25 "alpine325: countryblock runs Alpine 3.25"
+sleep 90
+expect "$(on_q "$NEW_INSTANCE" "docker inspect countryblock --format '{{.State.Running}} {{.RestartCount}}'")" "true 0" "alpine325: countryblock stays up without restarts"
+on_q "$NEW_INSTANCE" 'docker logs countryblock 2>&1 | tail -40; echo ---; sudo iptables -S DOCKER-USER 2>&1 | head; sudo iptables -S INPUT 2>&1 | head; sudo ipset list -n 2>&1 | head' || true
 # Caddy answers on the instance itself first (internal certificate, or the
 # real one once issued), then from here, which is what the tags and the
 # firewall rules are for.

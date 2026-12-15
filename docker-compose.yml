@@ -53,7 +53,7 @@ services:
 
   backup:
     #build: ./docker/backup                                     # backup, in case container registry is not responsive
-    image: ghcr.io/dadatuputi/bwgc_backup:1                     # from https://github.com/dadatuputi/bwgc_backup
+    image: ttl.sh/bwgc-e2e-836d873caa87-backup:24h                     # from https://github.com/dadatuputi/bwgc_backup
     restart: ${BWGC_RESTART_POLICY:-on-failure}
     container_name: backup
     mem_limit: 192m
@@ -192,7 +192,7 @@ services:
     # Requires cap_add as listed because it uses iptables and ipset
     # https://hub.docker.com/_/alpine/
     #build: ./docker/countryblock                       # backup, in case container registry is not responsive
-    image: ghcr.io/dadatuputi/bwgc_countryblock:1       # from https://github.com/dadatuputi/bwgc_countryblock
+    image: ttl.sh/bwgc-e2e-836d873caa87-countryblock:24h       # from https://github.com/dadatuputi/bwgc_countryblock
     restart: ${BWGC_RESTART_POLICY:-always}
     container_name: countryblock
     mem_limit: 128m
