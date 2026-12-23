@@ -17,6 +17,13 @@ Free on the Caddy path while egress stays under 1 GB per month and away from Chi
 
 Your vault, your `.env` and your data are untouched by a pull.
 
+> **Older images stop on 30 June 2027.** The `:master` tags of `bwgc_backup`,
+> `bwgc_caddy` and `bwgc_countryblock`, and the whole `bwgc_vaultwarden`
+> image, get no builds or security updates after that date. If your
+> `docker-compose.yml` names either, follow
+> [Updating Your Deployment](https://github.com/dadatuputi/bitwarden_gcloud/wiki/Updating-Your-Deployment)
+> before then to move to the maintained `:1` images.
+
 `watchtower`, which applies image updates, moves to the maintained
 `nickfedor/watchtower` image and runs by default. The old
 `containrrr/watchtower` is abandoned and does not work with current Docker
