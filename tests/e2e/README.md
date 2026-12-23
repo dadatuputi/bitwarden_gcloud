@@ -42,7 +42,7 @@ by the daemon. That is what the migration is for.
    and sees port 80 redirect.
 8. Deletes everything it created, whatever happened, unless `--keep`.
 
-About 25 minutes and about a cent. Every resource carries the label
+About 10 minutes and about a cent. Every resource carries the label
 `bwgc-e2e=<id>`; `--cleanup-only --id ID` removes one run's resources and
 `--sweep` removes any older than three hours.
 
@@ -56,7 +56,9 @@ tests/e2e/gce-smoke.sh --project my-bwgc-test --zone us-central1-a
 
 `--keep` leaves the instances up to look at; `--legacy-family` and
 `--target-family` pick the milestones; `--ref` is what the instance clones
-(the scripts under test always come from this checkout).
+(the scripts under test always come from this checkout); `--image
+backup=IMAGE` (also `caddy=`, `countryblock=`) runs a candidate image in
+place of the published one.
 
 The project must be one that holds nothing else. The script deletes by label
 and by name prefix, never anything it did not create, but a dedicated project
@@ -67,6 +69,10 @@ is the only setting in which a mistake is harmless.
 `.github/workflows/e2e-gce.yml` runs on `workflow_dispatch` and on the first of
 each month. It never runs on pull requests. It authenticates with Workload
 Identity Federation, so no key is stored in the repository.
+
+GitHub turns scheduled workflows off after 60 days without a commit. A weekly
+job in the same workflow pushes an empty commit to master once the last one
+is 50 days old, as the image repositories do.
 
 ### 1. Project
 
@@ -181,6 +187,24 @@ Actions → End-to-end on GCE → Run workflow. Read the log: each check prints
 If it fails, the resources are already deleted; re-run with `keep` ticked to
 inspect the instance, then delete it by hand or let the next run's sweep do
 it.
+
+## Testing candidate images
+
+To test a change to `bwgc_backup`, `bwgc_caddy` or `bwgc_countryblock`
+before it is published, give the workflow's `images` input, space-separated:
+
+- `backup@REF` builds `dadatuputi/bwgc_backup` at a branch or commit and runs
+  that. The image is pushed to `ttl.sh`, an anonymous registry that deletes
+  it after two hours.
+- `backup=IMAGE` runs an image already in a registry the instance can pull
+  from without logging in.
+
+The run checks that each container runs the image it was given. From the
+command line:
+
+```sh
+gh workflow run e2e-gce.yml --ref master -f basic_tier=true -f images="backup@my-branch"
+```
 
 ## What it does not cover
 
