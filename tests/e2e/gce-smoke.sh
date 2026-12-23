@@ -36,6 +36,7 @@ ID=
 LEGACY_FAMILY=
 TARGET_FAMILY=
 REF=master
+IMAGES=
 KEEP=0
 MODE=run
 
@@ -51,6 +52,8 @@ Usage: $0 --project PROJECT --zone ZONE [options]
                       (default: the newest live cos-*-lts)
   --ref REF           git ref the instance clones (default: master). The
                       scripts under test always come from this checkout.
+  --image SVC=IMAGE   run IMAGE in place of the published bwgc_SVC image
+                      (SVC: backup, caddy or countryblock; repeatable)
   --keep              leave the resources up for inspection
   --cleanup-only      delete this --id's resources and exit
   --sweep             delete every bwgc-e2e resource older than three hours
@@ -64,6 +67,13 @@ while [ $# -gt 0 ]; do
 	--legacy-family) LEGACY_FAMILY="$2"; shift 2 ;;
 	--target-family) TARGET_FAMILY="$2"; shift 2 ;;
 	--ref) REF="$2"; shift 2 ;;
+	--image)
+		case "$2" in
+		backup=?*|caddy=?*|countryblock=?*) ;;
+		*) echo "--image takes backup=, caddy= or countryblock=IMAGE: $2" >&2; exit 2 ;;
+		esac
+		case "${2#*=}" in *[!a-zA-Z0-9./:_@-]*) echo "not an image reference: ${2#*=}" >&2; exit 2 ;; esac
+		IMAGES="$IMAGES $2"; shift 2 ;;
 	--keep) KEEP=1; shift ;;
 	--cleanup-only) MODE=cleanup; shift ;;
 	--sweep) MODE=sweep; shift ;;
@@ -127,16 +137,9 @@ cf_restore_original() {
 		| jq -e '.success' >/dev/null && rm -f "$DNS_SAVE"
 }
 
-# A throwaway name beside the test hostname, with no record of its own, for
-# finding out whether ddclient creates a missing record or only updates one.
-probe_host() { printf 'ddprobe-%s.%s' "$1" "${CF_TEST_HOSTNAME#*.}"; }
-cf_probe_records() { cf "$CF_API/zones/$CF_ZONE_ID/dns_records?name=$(probe_host "$1")" | jq -c '.result[]'; }
-cf_delete_probe() { cf_probe_records "$1" | jq -r '.id' | while IFS= read -r rid; do cf -X DELETE "$CF_API/zones/$CF_ZONE_ID/dns_records/$rid" >/dev/null; done; }
-
 cleanup_id() {
 	say "Cleaning up bwgc-e2e=$1"
 	if tier2; then cf_restore_original || echo "could not restore $CF_TEST_HOSTNAME; check the zone" >&2; fi
-	if tier2; then cf_delete_probe "$1" || echo "could not delete $(probe_host "$1"); check the zone" >&2; fi
 	for inst in $(gcloud compute instances list --filter="$(label_filter "$1")" --format='value(name)' 2>/dev/null); do
 		echo "deleting instance $inst"
 		gcloud compute instances delete "$inst" --zone "$ZONE" --quiet >/dev/null 2>&1 || echo "  (already gone)"
@@ -200,14 +203,42 @@ finish() {
 }
 trap finish EXIT
 
-on() { gcloud compute ssh "$1" --zone "$ZONE" --command "$2"; }
-on_q() { gcloud compute ssh "$1" --zone "$ZONE" --command "$2" 2>/dev/null | tr -d '\r'; }
+# gcloud compute ssh costs a second or two of API calls before every command.
+# Once it has put the key on an instance, plain ssh over one shared connection
+# reaches the same user at the same address.
+SSH_OPTS="-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+  -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 \
+  -o ControlMaster=auto -o ControlPath=$WORK/cm-%C -o ControlPersist=120"
+on() {
+	if [ -s "$WORK/target-$1" ]; then
+		# shellcheck disable=SC2086
+		ssh $SSH_OPTS -i "$HOME/.ssh/google_compute_engine" "$(cat "$WORK/target-$1")" "$2"
+		return
+	fi
+	rc=0
+	gcloud compute ssh "$1" --zone "$ZONE" --command "$2" || rc=$?
+	if [ "$rc" -ne 255 ]; then
+		t=$(gcloud compute ssh "$1" --zone "$ZONE" --dry-run 2>/dev/null | awk '{print $NF}')
+		case "$t" in
+		?*@?*)
+			# shellcheck disable=SC2086
+			if ssh $SSH_OPTS -i "$HOME/.ssh/google_compute_engine" "$t" true </dev/null >/dev/null 2>&1; then
+				printf '%s' "$t" > "$WORK/target-$1"
+			fi ;;
+		esac
+	fi
+	return "$rc"
+}
+on_q() { on "$1" "$2" 2>/dev/null | tr -d '\r'; }
+# Drop the shared connection before a reboot, so nothing waits on a dead one.
+# shellcheck disable=SC2086
+ssh_drop() { [ -s "$WORK/target-$1" ] && ssh $SSH_OPTS -O exit "$(cat "$WORK/target-$1")" >/dev/null 2>&1; :; }
 
 # BWGC_WAIT_SLEEP is the same knob the maintenance scripts honour, so a run
 # against a mock gcloud does not wait on anything.
 SLEEP=${BWGC_WAIT_SLEEP:-10}
-wait_for() { # wait_for <what> <tries> <command...>
-	what=$1; tries=$2; shift 2
+wait_for() { # wait_for <what> <seconds> <command...>
+	what=$1; tries=$(( $2 / (SLEEP > 0 ? SLEEP : 1) )); shift 2
 	printf 'waiting for %s' "$what"
 	i=0
 	while [ $i -lt "$tries" ]; do
@@ -308,7 +339,7 @@ create_legacy() {
 		--scopes compute-ro >/dev/null
 }
 must "instance $INSTANCE created from $LEGACY_FAMILY" create_legacy
-wait_for "ssh on $INSTANCE" 30 ssh_ok "$INSTANCE" || exit 1
+wait_for "ssh on $INSTANCE" 300 ssh_ok "$INSTANCE" || exit 1
 
 on "$INSTANCE" "set -e; \
   git clone -q https://github.com/dadatuputi/bitwarden_gcloud ~/bitwarden_gcloud; \
@@ -317,6 +348,13 @@ on "$INSTANCE" "set -e; \
   mkdir -p tests/e2e" >/dev/null
 # The overlay from this checkout, whatever the instance cloned.
 gcloud compute scp "$ROOT/tests/e2e/docker-compose.e2e.yml" "$INSTANCE:~/bitwarden_gcloud/tests/e2e/" --zone "$ZONE" >/dev/null
+# Candidate images go into the clone's docker-compose.yml, which the
+# migration and the upgrade carry along like any local edit.
+for img in $IMAGES; do
+	svc=${img%%=*}; ref=${img#*=}
+	use_image() { on "$INSTANCE" "cd ~/bitwarden_gcloud && sed -i 's#image: ghcr.io/dadatuputi/bwgc_$svc:[^ ]*#image: $ref#' docker-compose.yml && grep -q 'image: $ref ' docker-compose.yml"; }
+	must "$svc runs the candidate image $ref" use_image
+done
 SEED_EMAIL="e2e-$ID@example.test"
 # The hostname the vault is served on. With Cloudflare it is the real test
 # hostname; otherwise a name that resolves nowhere and is reached by address.
@@ -332,21 +370,23 @@ start_legacy() {
   . ~/.bwgc-compose.sh; docker-compose up -d 2>&1 | tail -3"
 }
 must "legacy stack started from the home directory" start_legacy
-wait_for "the vault" 30 vault_alive "$INSTANCE" || exit 1
+wait_for "the vault" 300 vault_alive "$INSTANCE" || exit 1
 
 say "Step 2: seed the vault"
 # An account through the API, so the database holds something that would be
 # missing from a fresh, empty vault, and a file among the attachments.
 # Vaultwarden 1.37 dropped the one-step /identity/accounts/register (404) for
 # the clients' two-step flow: send-verification-email returns a token in the
-# body when no mail is configured, and register/finish takes it.
+# body when no mail is configured, and register/finish takes it. 1.38 also
+# requires the account's key pair.
 token=$(on_q "$INSTANCE" "docker exec backup curl -s -X POST http://bitwarden:80/identity/accounts/register/send-verification-email \
   -H 'Content-Type: application/json' \
   -d '{\"email\":\"$SEED_EMAIL\",\"name\":\"e2e\"}'")
-out=$(on_q "$INSTANCE" "docker exec backup curl -s -o /dev/null -w '%{http_code}' -X POST http://bitwarden:80/identity/accounts/register/finish \
+out=$(on_q "$INSTANCE" "docker exec backup curl -s -o /tmp/register.out -w '%{http_code}' -X POST http://bitwarden:80/identity/accounts/register/finish \
   -H 'Content-Type: application/json' \
-  -d '{\"email\":\"$SEED_EMAIL\",\"emailVerificationToken\":\"$token\",\"masterPasswordHash\":\"e2e-fixture-not-a-real-hash-0000000000000000\",\"userSymmetricKey\":\"2.e2e-fixture|e2e-fixture|e2e-fixture\",\"kdf\":0,\"kdfIterations\":600000}'")
+  -d '{\"email\":\"$SEED_EMAIL\",\"emailVerificationToken\":\"$token\",\"masterPasswordHash\":\"e2e-fixture-not-a-real-hash-0000000000000000\",\"userSymmetricKey\":\"2.e2e-fixture|e2e-fixture|e2e-fixture\",\"userAsymmetricKeys\":{\"publicKey\":\"e2e-fixture\",\"encryptedPrivateKey\":\"2.e2e-fixture|e2e-fixture|e2e-fixture\"},\"kdf\":0,\"kdfIterations\":600000}'")
 expect "$out" 200 "an account is registered through the API (HTTP status)"
+[ "$out" = 200 ] || { on_q "$INSTANCE" 'docker exec backup cat /tmp/register.out' | head -c 600 | sed 's/^/       /'; echo; }
 out=$(on_q "$INSTANCE" 'docker exec backup sqlite3 /data/db.sqlite3 "select email from users"')
 expect "$out" "$SEED_EMAIL" "the account is in the database"
 write_marker() { on "$INSTANCE" "sudo mkdir -p ~/bitwarden_gcloud/bitwarden/attachments && printf '%s' '$ID' | sudo tee ~/bitwarden_gcloud/bitwarden/attachments/e2e-marker >/dev/null"; }
@@ -371,11 +411,11 @@ say "Step 4: reboot and start again from the data disk"
 # path first, and bwgc.service must replace them.
 boot=$(on_q "$INSTANCE" 'cat /proc/sys/kernel/random/boot_id')
 on "$INSTANCE" 'sync; sudo systemctl reboot' >/dev/null 2>&1 || true
-sleep $((SLEEP * 2))
+ssh_drop "$INSTANCE"
 rebooted() { [ "$(on_q "$INSTANCE" 'cat /proc/sys/kernel/random/boot_id')" != "$boot" ]; }
-wait_for "the reboot" 30 rebooted || exit 1
-wait_for "bwgc.service" 30 stack_active "$INSTANCE" || exit 1
-wait_for "the vault" 30 vault_alive "$INSTANCE" || exit 1
+wait_for "the reboot" 300 rebooted || exit 1
+wait_for "bwgc.service" 300 stack_active "$INSTANCE" || exit 1
+wait_for "the vault" 300 vault_alive "$INSTANCE" || exit 1
 verify_on_disk "$INSTANCE" "after reboot"
 
 say "Step 5: upgrade-cos.sh to $TARGET_FAMILY"
@@ -395,7 +435,7 @@ out=$(on_q "$NEW_INSTANCE" 'grep ^VERSION= /etc/os-release | cut -d= -f2')
 expect "$out" "$want" "the replacement runs milestone $want"
 out=$(gcloud compute instances describe "$NEW_INSTANCE" --zone "$ZONE" --format='value(metadata.items.cos-update-strategy)' 2>/dev/null)
 expect "$out" update_enabled "the replacement has OS updates enabled"
-wait_for "the vault" 30 vault_alive "$NEW_INSTANCE" || exit 1
+wait_for "the vault" 300 vault_alive "$NEW_INSTANCE" || exit 1
 verify_on_disk "$NEW_INSTANCE" "after upgrade"
 
 # ---------------------------------------------------------------------------
@@ -415,8 +455,17 @@ external_ip() { gcloud compute instances describe "$1" --zone "$ZONE" --format='
 # curl writes the -w code even when it fails (000 on a timeout), and its
 # exit status must not end the subshell under set -e before it is printed.
 http_code() { out=$(curl -sk --max-time 20 -o /dev/null -w '%{http_code}' "$@" 2>/dev/null) || true; printf '%s' "${out:-000}"; }
-# Through Cloudflare, with certificate verification, as a client would.
-via_cloudflare() { [ "$(curl -s --max-time 20 -o /dev/null -w '%{http_code}' "https://$CF_TEST_HOSTNAME/alive")" = 200 ]; }
+# Through Cloudflare, with certificate verification, as a client would. The
+# edge address it first answers on is kept: after the Caddy phase the runner's
+# resolver holds the A record for its TTL, and the zone's edge addresses do
+# not change, so the return to the tunnel is checked there without waiting.
+CF_EDGE=
+via_cloudflare() {
+	r=$(curl -s --max-time 20 -o /dev/null -w '%{http_code} %{remote_ip}' \
+		${CF_EDGE:+--resolve "$CF_TEST_HOSTNAME:443:$CF_EDGE"} "https://$CF_TEST_HOSTNAME/alive") || return 1
+	[ "${r%% *}" = 200 ] || return 1
+	[ -n "$CF_EDGE" ] || CF_EDGE=${r#* }
+}
 # Over a real certificate, straight at the instance.
 via_letsencrypt() { [ "$(curl -s --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$DOMAIN:443:$1" "https://$DOMAIN/alive")" = 200 ]; }
 
@@ -479,7 +528,7 @@ expect "$seeded" yes "tunnel: the vault still holds the seeded account"
 on "$NEW_INSTANCE" 'sudo systemctl start bwgc-supervise.service' >/dev/null 2>&1
 expect "$(containers "$NEW_INSTANCE")" "backup bitwarden cloudflared watchtower " "tunnel: a supervisor run leaves the container set alone"
 if tier2; then
-	if wait_for "the vault through Cloudflare" 18 via_cloudflare; then cf_ok=yes; else cf_ok=no; fi
+	if wait_for "the vault through Cloudflare" 180 via_cloudflare; then cf_ok=yes; else cf_ok=no; fi
 	expect "$cf_ok" yes "tunnel: the vault answers through Cloudflare at $CF_TEST_HOSTNAME"
 fi
 
@@ -505,11 +554,16 @@ IP=$(external_ip "$NEW_INSTANCE")
 expect "$(containers "$NEW_INSTANCE")" "backup bitwarden countryblock ddns fail2ban proxy watchtower " "caddy: the seven containers run and cloudflared is gone"
 if seeded_ok "$NEW_INSTANCE"; then seeded=yes; else seeded=no; fi
 expect "$seeded" yes "caddy: the vault still holds the seeded account"
+for img in $IMAGES; do
+	svc=${img%%=*}; ref=${img#*=}
+	[ "$svc" = caddy ] && ctr=proxy || ctr=$svc
+	expect "$(on_q "$NEW_INSTANCE" "docker inspect $ctr --format '{{.Config.Image}}'")" "$ref" "caddy: $ctr runs the candidate image"
+done
 # Caddy answers on the instance itself first (internal certificate, or the
 # real one once issued), then from here, which is what the tags and the
 # firewall rules are for.
 on_caddy() { [ "$(on_q "$NEW_INSTANCE" "curl -sk --max-time 10 -o /dev/null -w '%{http_code}' --resolve $DOMAIN:443:127.0.0.1 https://$DOMAIN/alive")" = 200 ]; }
-wait_for "caddy on the instance" 18 on_caddy || true
+wait_for "caddy on the instance" 180 on_caddy || true
 hdrs=$(on_q "$NEW_INSTANCE" "curl -skI --max-time 10 --resolve $DOMAIN:443:127.0.0.1 https://$DOMAIN/alive")
 case "$hdrs" in *"HTTP/"*" 200"*) code=200 ;; *) code=$(printf '%s' "$hdrs" | head -1) ;; esac
 expect "$code" 200 "caddy: the vault answers over TLS on the instance"
@@ -520,65 +574,29 @@ expect "$srv" hidden "caddy: the Server header is removed"
 expect "$(http_code --resolve "$DOMAIN:443:$IP" "https://$DOMAIN/alive")" 200 "caddy: the vault answers from outside at $IP:443"
 expect "$(http_code "http://$IP/")" 308 "caddy: port 80 redirects to https"
 if tier2; then
-	if wait_for "a Let's Encrypt certificate" 24 via_letsencrypt "$IP"; then le_ok=yes; else le_ok=no; fi
+	if wait_for "a Let's Encrypt certificate" 240 via_letsencrypt "$IP"; then le_ok=yes; else le_ok=no; fi
 	expect "$le_ok" yes "caddy: the vault answers at $DOMAIN with a certificate a client trusts"
 	# ddns must have accepted the token and found the record current.
 	ddlog=$(on_q "$NEW_INSTANCE" 'docker logs ddns 2>&1 | tail -20')
 	case "$ddlog" in *SUCCESS*|*skipped*|*"IP address"*) dd=ok ;; *) dd=none ;; esac
 	expect "$dd" ok "caddy: ddclient reached Cloudflare with the token"
-
-	# Does ddclient's Cloudflare driver create a record that does not exist,
-	# or only update one? The wiki has readers make the record by hand
-	# because nobody knew. Reported, not judged: either answer is a finding.
-	# A documentation address (RFC 5737), so the name never reaches a host.
-	PROBE=$(probe_host "$ID")
-	cf_delete_probe "$ID"
-	if [ -z "$(cf_probe_records "$ID")" ]; then
-		# Written on the host and copied in: a heredoc through docker exec -i
-		# over ssh hung a run until the job timed out. Every call is bounded.
-		on "$NEW_INSTANCE" "umask 077; cat > /tmp/ddprobe.conf" <<EOF
-use=cmd, cmd='echo 192.0.2.10'
-protocol=cloudflare
-zone=${CF_TEST_HOSTNAME#*.}
-ttl=1
-login=token
-password=$CF_DNS_TOKEN
-$PROBE
-EOF
-		probelog=$(on_q "$NEW_INSTANCE" 'timeout 30 docker cp /tmp/ddprobe.conf ddns:/tmp/ddprobe.conf; rm -f /tmp/ddprobe.conf; \
-  timeout 120 docker exec ddns ddclient -daemon=0 -foreground -verbose -noquiet -file /tmp/ddprobe.conf -cache /tmp/ddprobe.cache </dev/null 2>&1; \
-  echo "ddclient exit $?"; timeout 30 docker exec ddns rm -f /tmp/ddprobe.conf /tmp/ddprobe.cache' </dev/null)
-		ddver=$(on_q "$NEW_INSTANCE" 'timeout 30 docker exec ddns sh -c "ddclient --version 2>&1 || ddclient -version 2>&1" </dev/null | head -1' </dev/null)
-		after=$(cf_probe_records "$ID" | jq -r '"\(.type) \(.content)"' | head -1)
-		echo "  ddclient probe ($ddver) on $PROBE, which had no record:"
-		printf '%s\n' "$probelog" | grep -v -i 'password\|token' | tail -25 | sed 's/^/       | /'
-		if [ "$after" = "A 192.0.2.10" ]; then
-			echo "  INFO ddclient CREATED the missing A record ($after)"
-		elif [ -n "$after" ]; then
-			echo "  INFO ddclient left a record, but not the expected one: $after"
-		else
-			echo "  INFO ddclient did NOT create the missing record"
-		fi
-		cf_delete_probe "$ID"
-		[ -z "$(cf_probe_records "$ID")" ] && gone=yes || gone=no
-		expect "$gone" yes "caddy: the ddclient probe record $PROBE is removed again"
-	else
-		fail "caddy: $PROBE could not be cleared before the ddclient probe"
-	fi
 fi
 
 say "Step 8: back to the tunnel, ports closed"
 must "the stack is switched to the tunnel file set again" switch_to_tunnel "$NEW_INSTANCE" "$TUNNEL_TOKEN"
 close_ports "$NEW_INSTANCE"
 expect "$(containers "$NEW_INSTANCE")" "backup bitwarden cloudflared watchtower " "tunnel again: bitwarden, backup, cloudflared and watchtower run, nothing else"
-sleep "$((SLEEP * 2))"
-expect "$(http_code --resolve "$DOMAIN:443:$IP" "https://$DOMAIN/alive")" 000 "tunnel again: nothing answers from outside on 443"
-expect "$(http_code "http://$IP/")" 000 "tunnel again: nothing answers from outside on 80"
+# A closed port drops packets, so a probe ends at its timeout: short probes,
+# repeated, tell closed from slow without a fixed wait.
+closed() { [ "$(http_code --max-time 4 "$@")" = 000 ]; }
+wait_for "port 443 to close" 60 closed --resolve "$DOMAIN:443:$IP" "https://$DOMAIN/alive" || true
+expect "$(http_code --max-time 8 --resolve "$DOMAIN:443:$IP" "https://$DOMAIN/alive")" 000 "tunnel again: nothing answers from outside on 443"
+expect "$(http_code --max-time 8 "http://$IP/")" 000 "tunnel again: nothing answers from outside on 80"
 if tier2; then
 	must "the original DNS record is restored" cf_restore_original
-	# The A record had a 60 s TTL; a resolver may hand it out for that long
-	# after the CNAME is back, and the ports are closed, so allow for it.
-	if wait_for "the vault through Cloudflare again" 24 via_cloudflare; then cf_ok=yes; else cf_ok=no; fi
+	# At the edge address kept from Step 6, so the A record the runner's
+	# resolver may still hold does not matter.
+	if wait_for "the vault through Cloudflare again" 240 via_cloudflare; then cf_ok=yes; else cf_ok=no; fi
 	expect "$cf_ok" yes "tunnel again: the vault answers through Cloudflare at $CF_TEST_HOSTNAME"
 fi
 

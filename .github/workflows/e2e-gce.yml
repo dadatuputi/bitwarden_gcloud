@@ -33,8 +33,14 @@ on:
         description: Ignore the Cloudflare secrets and run the basic tier only
         type: boolean
         default: false
+      images:
+        description: "Candidate images, space-separated: SVC=IMAGE, or SVC@REF to build bwgc_SVC at REF (SVC: backup, caddy, countryblock)"
+        default: ""
   schedule:
-    - cron: '0 5 1 * *'
+    # Off the hour, when scheduled runs are least often delayed or dropped.
+    - cron: '23 5 1 * *'
+    # Weekly, for the keepalive job only.
+    - cron: '41 4 * * 1'
 
 permissions:
   contents: read
@@ -47,6 +53,11 @@ concurrency:
 
 env:
   CLOUDSDK_CORE_DISABLE_PROMPTS: 1
+  # Poll every 3 s instead of 10, with the same five-minute limits.
+  BWGC_WAIT_SLEEP: 3
+  BWGC_WAIT_TRIES: 100
+  BWGC_MOUNT_TRIES: 100
+  BWGC_STACK_TRIES: 100
   # Optional: a tunnel's run token, a DNS-edit token scoped to one zone, that
   # zone's id and the hostname the test may rewrite. Empty when unset, and
   # the script then skips the checks through Cloudflare.
@@ -57,8 +68,14 @@ env:
   CF_TEST_HOSTNAME: ${{ inputs.basic_tier != true && vars.CF_TEST_HOSTNAME || '' }}
 
 jobs:
+  keepalive:
+    if: github.event.schedule == '41 4 * * 1'
+    uses: dadatuputi/bwgc_workflows/.github/workflows/keepalive.yml@3e137f8ccf412d4784ed0d8b24ca77e6d73062d0 # v1.1.3
+    permissions:
+      contents: write
+
   e2e:
-    if: vars.GCP_PROJECT != ''
+    if: vars.GCP_PROJECT != '' && github.event.schedule != '41 4 * * 1'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -87,9 +104,38 @@ jobs:
       - name: Choose a run id
         run: echo "E2E_ID=$(date -u +%m%d%H%M)" >> "$GITHUB_ENV"
 
+      - name: Build or name the candidate images
+        if: inputs.images != ''
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          set -eu
+          args=
+          for spec in $IMAGES; do
+            case "$spec" in
+            backup[=@]?*|caddy[=@]?*|countryblock[=@]?*) ;;
+            *) echo "::error::not SVC=IMAGE or SVC@REF: $spec"; exit 1 ;;
+            esac
+            case "$spec" in
+            *=*) args="$args --image $spec"; continue ;;
+            esac
+            svc=${spec%%@*}; ref=${spec#*@}
+            case "$ref" in *[!a-zA-Z0-9._/-]*|-*) echo "::error::not a git ref: $ref"; exit 1 ;; esac
+            tag="ttl.sh/bwgc-e2e-$GITHUB_RUN_ID-$svc-$(openssl rand -hex 6):2h"
+            git clone -q --filter=blob:none "https://github.com/dadatuputi/bwgc_$svc" "$RUNNER_TEMP/bwgc_$svc"
+            git -C "$RUNNER_TEMP/bwgc_$svc" fetch -q origin "$ref"
+            git -C "$RUNNER_TEMP/bwgc_$svc" checkout -q FETCH_HEAD
+            echo "bwgc_$svc at $ref is $(git -C "$RUNNER_TEMP/bwgc_$svc" rev-parse HEAD), pushed as $tag"
+            docker build -q -t "$tag" "$RUNNER_TEMP/bwgc_$svc"
+            docker push -q "$tag"
+            args="$args --image $svc=$tag"
+          done
+          echo "E2E_IMAGE_ARGS=$args" >> "$GITHUB_ENV"
+
       - name: Run the end-to-end test
         run: |
-          ./tests/e2e/gce-smoke.sh \
+          # shellcheck disable=SC2086
+          ./tests/e2e/gce-smoke.sh $E2E_IMAGE_ARGS \
             --project "${{ vars.GCP_PROJECT }}" \
             --zone "${{ inputs.zone || 'us-central1-a' }}" \
             --id "$E2E_ID" \
@@ -118,3 +164,20 @@ jobs:
             --project "${{ vars.GCP_PROJECT }}" \
             --zone "${{ inputs.zone || 'us-central1-a' }}" \
             --sweep
+
+      # gcloud compute ssh adds each run's new key to the project's metadata.
+      # Only one run is active at a time (concurrency above), so every
+      # runner: key there is this run's or a finished run's.
+      - name: Remove the runners' SSH keys from the project
+        if: always()
+        run: |
+          gcloud compute project-info describe --format=json \
+            | jq -r '.commonInstanceMetadata.items[]? | select(.key == "ssh-keys") | .value' > "$RUNNER_TEMP/keys"
+          cut -d: -f1 "$RUNNER_TEMP/keys" | sort | uniq -c
+          grep -v '^runner:' "$RUNNER_TEMP/keys" > "$RUNNER_TEMP/keep" || true
+          removed=$(( $(grep -c . "$RUNNER_TEMP/keys") - $(grep -c . "$RUNNER_TEMP/keep") ))
+          echo "removing $removed runner key(s)"
+          if [ "$removed" -eq 0 ]; then exit 0
+          elif [ -s "$RUNNER_TEMP/keep" ]; then gcloud compute project-info add-metadata --metadata-from-file ssh-keys="$RUNNER_TEMP/keep"
+          else gcloud compute project-info remove-metadata --keys ssh-keys
+          fi
