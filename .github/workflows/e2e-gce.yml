@@ -164,3 +164,20 @@ jobs:
             --project "${{ vars.GCP_PROJECT }}" \
             --zone "${{ inputs.zone || 'us-central1-a' }}" \
             --sweep
+
+      # gcloud compute ssh adds each run's new key to the project's metadata.
+      # Only one run is active at a time (concurrency above), so every
+      # runner: key there is this run's or a finished run's.
+      - name: Remove the runners' SSH keys from the project
+        if: always()
+        run: |
+          gcloud compute project-info describe --format=json \
+            | jq -r '.commonInstanceMetadata.items[]? | select(.key == "ssh-keys") | .value' > "$RUNNER_TEMP/keys"
+          cut -d: -f1 "$RUNNER_TEMP/keys" | sort | uniq -c
+          grep -v '^runner:' "$RUNNER_TEMP/keys" > "$RUNNER_TEMP/keep" || true
+          removed=$(( $(grep -c . "$RUNNER_TEMP/keys") - $(grep -c . "$RUNNER_TEMP/keep") ))
+          echo "removing $removed runner key(s)"
+          if [ "$removed" -eq 0 ]; then exit 0
+          elif [ -s "$RUNNER_TEMP/keep" ]; then gcloud compute project-info add-metadata --metadata-from-file ssh-keys="$RUNNER_TEMP/keep"
+          else gcloud compute project-info remove-metadata --keys ssh-keys
+          fi
