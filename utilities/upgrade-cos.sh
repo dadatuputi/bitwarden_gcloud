@@ -20,6 +20,7 @@ BOOT_SIZE=10GB
 MACHINE_TYPE=e2-micro
 BOOT_DISK_NAME=
 REBOOT_TIME=06:00
+REBOOT_TIME_SET=0
 INSTANCE=
 NEW_INSTANCE=
 ZONE=
@@ -90,7 +91,7 @@ while [ $# -gt 0 ]; do
 	--mount) MOUNT="$2"; shift 2 ;;
 	--boot-size) BOOT_SIZE="$2"; BOOT_SIZE_SET=1; shift 2 ;;
 	--boot-disk-device-name) BOOT_DISK_NAME="$2"; shift 2 ;;
-	--reboot-time) REBOOT_TIME="$2"; shift 2 ;;
+	--reboot-time) REBOOT_TIME="$2"; REBOOT_TIME_SET=1; shift 2 ;;
 	--keep-old) KEEP_OLD=1; DELETE_FIRST=0; shift ;;
 	--delete-first) DELETE_FIRST=1; shift ;;
 	--overlap) DELETE_FIRST=0; shift ;;
@@ -333,7 +334,7 @@ on_vm "$INSTANCE" "set -e; cd $MOUNT/bitwarden_gcloud; \
   case \$LATEST in \
   *.aes256) \
     docker exec backup sh -c \"openssl enc -d -aes256 -salt -pbkdf2 \
-      -pass pass:\\\"\\\$BACKUP_ENCRYPTION_KEY\\\" -in /data/backups/\$(basename \$LATEST) \
+      -pass env:BACKUP_ENCRYPTION_KEY -in /data/backups/\$(basename \$LATEST) \
       | tar tzf - | grep -qx db.sqlite3\" \
     && echo 'BACKUP_VERIFIED' ;; \
   *) \
@@ -392,6 +393,15 @@ NO_SA=
 NO_SCOPES=
 [ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SA" ] && NO_SA=1
 [ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SCOPES" ] && NO_SCOPES=1
+NO_ADDRESS=
+[ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_AC_NAME" ] && NO_ADDRESS=1
+
+if [ "$REBOOT_TIME_SET" -eq 0 ]; then
+	OLD_REBOOT=$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
+		--format='value(metadata.items.user-data)' 2>/dev/null \
+		| sed -n 's/^ *OnCalendar=\*-\*-\* \([0-2][0-9]:[0-5][0-9]\):00 *$/\1/p' | head -1)
+	[ -n "$OLD_REBOOT" ] && REBOOT_TIME=$OLD_REBOOT
+fi
 
 # Instance metadata other than what the cloud-config sets, such as
 # enable-oslogin, block-project-ssh-keys and ssh-keys.
@@ -422,6 +432,8 @@ echo "  scopes           ${OLD_SCOPES:-default}"
 echo "  service account  ${OLD_SA:-none}"
 echo "  metadata         user-data, cos-update-strategy$(printf '%s' "$META_EXTRA" | sed 's/=[^,]*//g; s/,/, /g')"
 echo "  network tier     ${OLD_TIER:-default}"
+[ -z "$NO_ADDRESS" ] || echo "  external IP      none"
+echo "  reboot window    $REBOOT_TIME"
 echo "  labels           ${OLD_LABELS:-none}"
 echo "  network          ${OLD_NETWORK:-default}/${OLD_SUBNET:-default}"
 
@@ -495,15 +507,27 @@ $DISK_NAME, and a backup is in $LOCAL_BACKUP_DIR. Build the replacement by hand:
       --boot-disk-size $BOOT_SIZE --boot-disk-type pd-standard \\
       --disk name=$DISK_NAME,device-name=$DISK_NAME,mode=rw,boot=no \\
       --metadata-from-file user-data=$CC$META_EXTRA --metadata cos-update-strategy=update_enabled \\
-      ${OLD_TAGS:+--tags $OLD_TAGS }${OLD_TIER:+--network-tier $OLD_TIER }${NO_SA:+--no-service-account }${NO_SCOPES:+--no-scopes }${OLD_SCOPES:+--scopes $OLD_SCOPES }${OLD_SA:+--service-account $OLD_SA }${OLD_LABELS:+--labels $OLD_LABELS }${OLD_NETWORK:+--network $OLD_NETWORK }${OLD_SUBNET:+--subnet $OLD_SUBNET }${RESERVED_IP:+--address $RESERVED_IP}
+      ${OLD_TAGS:+--tags $OLD_TAGS }${OLD_TIER:+--network-tier $OLD_TIER }${NO_ADDRESS:+--no-address }${NO_SA:+--no-service-account }${NO_SCOPES:+--no-scopes }${OLD_SCOPES:+--scopes $OLD_SCOPES }${OLD_SA:+--service-account $OLD_SA }${OLD_LABELS:+--labels $OLD_LABELS }${OLD_NETWORK:+--network $OLD_NETWORK }${OLD_SUBNET:+--subnet $OLD_SUBNET }${RESERVED_IP:+--address $RESERVED_IP}
 
 The files named there are temporary; copy them somewhere safe first.
+EOF
+}
+CREATE_TRIED=
+new_exists() {
+	[ -n "$CREATE_TRIED" ] || return 1
+	gcloud compute instances describe "$NEW_INSTANCE" --zone "$ZONE" >/dev/null 2>&1 || return 1
+	cat <<EOF
+
+$NEW_INSTANCE exists even though its creation reported an error, and it holds
+$DISK_NAME. Check it with: gcloud compute instances describe $NEW_INSTANCE --zone $ZONE
+If it is not serving, delete it and re-run.
 EOF
 }
 on_exit() {
 	set +e
 	case "$PHASE" in
 	down)
+		new_exists && return
 		echo ""
 		echo "Stopped before the replacement existed. Bringing $INSTANCE back up."
 		# stop waits for any stop, detach or delete still running on Google's side.
@@ -518,7 +542,8 @@ on_exit() {
 		fi
 		if [ -n "${IP_RELEASED:-}" ]; then
 			gcloud compute instances add-access-config "$INSTANCE" --zone "$ZONE" \
-				--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP"
+				--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP" \
+				${OLD_TIER:+--network-tier "$OLD_TIER"}
 		fi
 		if ! gcloud compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(disks[].deviceName)' | grep -q "$DISK_NAME"; then
 			gcloud compute instances attach-disk "$INSTANCE" --disk "$DISK_NAME" \
@@ -531,7 +556,7 @@ on_exit() {
 			echo "Could not start $INSTANCE. Start it by hand once $DISK_NAME is attached."
 		fi
 		;;
-	deleted) print_rebuild ;;
+	deleted) new_exists || print_rebuild ;;
 	esac
 }
 RECOVERY_LOG="$LOCAL_BACKUP_DIR/upgrade-recovery.log"
@@ -579,6 +604,7 @@ if [ "$DELETE_FIRST" -eq 1 ]; then
 fi
 
 say "Step 3/7: create the replacement with the disk attached from first boot"
+CREATE_TRIED=1
 if ! gcloud compute instances create "$NEW_INSTANCE" \
 	--zone "$ZONE" \
 	--machine-type "$MACHINE_TYPE" \
@@ -592,6 +618,7 @@ if ! gcloud compute instances create "$NEW_INSTANCE" \
 	--metadata cos-update-strategy=update_enabled \
 	${OLD_TAGS:+--tags "$OLD_TAGS"} \
 	${OLD_TIER:+--network-tier "$OLD_TIER"} \
+	${NO_ADDRESS:+--no-address} \
 	${NO_SA:+--no-service-account} \
 	${NO_SCOPES:+--no-scopes} \
 	${OLD_SCOPES:+--scopes "$OLD_SCOPES"} \

@@ -100,15 +100,21 @@ case "$1 $2" in
 	case "$3" in
 	create) [ "${MOCK_FAIL_CREATE:-0}" = "1" ] && { echo "ERROR: ZONE_RESOURCE_POOL_EXHAUSTED" >&2; exit 1; } ;;
 	describe)
+		# A failed create leaves no instance unless MOCK_CREATE_LANDED says it
+		# went through on Google's side anyway.
+		if [ "${MOCK_FAIL_CREATE:-0}" = "1" ] && [ "$4" = "${MOCK_NEW_INSTANCE:-vault-old-129}" ] \
+			&& [ "${MOCK_CREATE_LANDED:-0}" != "1" ]; then exit 1; fi
 		# Answer by the --format asked for, so carry-over of tags, scopes and
 		# service account is actually exercised rather than silently skipped.
 		FMT=""
 		for a in "$@"; do case "$a" in --format=*) FMT="${a#--format=}" ;; esac; done
 		case "$FMT" in
-		*'accessConfigs[0].name'*) printf 'external-nat\n' ;;
+		*'accessConfigs[0].name'*) printf '%s\n' "${MOCK_AC_NAME-external-nat}" ;;
 		*networkTier*)             printf '%s\n' "${MOCK_TIER-STANDARD}" ;;
 		*'metadata.items[].key'*)  printf 'user-data;enable-oslogin;cos-update-strategy\n' ;;
 		*metadata.items.enable-oslogin*) printf 'TRUE\n' ;;
+		*metadata.items.user-data*) printf '%s\n' "${MOCK_USER_DATA-}" ;;
+		*metadata.items.startup-script*) printf '%s\n' "${MOCK_STARTUP_SCRIPT-}" ;;
 		*tags.items*)              printf '%s\n' "${MOCK_TAGS-http-server;https-server}" ;;
 		*scopes*)                  printf '%s\n' "${MOCK_SCOPES-https://www.googleapis.com/auth/compute.readonly}" ;;
 		*serviceAccounts*email*)   printf '%s\n' "${MOCK_SA-123-compute@developer.gserviceaccount.com}" ;;

@@ -127,6 +127,8 @@ install_compose_helper
 STACK_DOWN=0
 META_WRITTEN=0
 BACKUP_META=
+OLD_STARTUP=
+STARTUP_REMOVED=0
 roll_back() {
 	set +e
 	[ "$STACK_DOWN" -eq 1 ] || return 0
@@ -141,6 +143,10 @@ EOF
 		else
 			gcloud compute instances remove-metadata "$INSTANCE" --zone "$ZONE" --keys user-data
 		fi || echo "Could not restore the user-data metadata. The original is in $BACKUP_META." >&2
+	fi
+	if [ "$STARTUP_REMOVED" -eq 1 ]; then
+		gcloud compute instances add-metadata "$INSTANCE" --zone "$ZONE" --metadata-from-file startup-script="$OLD_STARTUP" || \
+			echo "Could not restore the startup-script metadata. The original is in $OLD_STARTUP." >&2
 	fi
 	on_vm "cd /; sudo rm -rf $MOUNT/bitwarden_gcloud; sudo umount $MOUNT" || \
 		echo "Could not clear the data disk. Before re-running, on the instance: sudo rm -rf $MOUNT/bitwarden_gcloud && sudo umount $MOUNT" >&2
@@ -338,7 +344,7 @@ on_vm 'set -e; cd ~/bitwarden_gcloud; \
   case "$LATEST" in \
   *.aes256) \
     docker exec backup sh -c "openssl enc -d -aes256 -salt -pbkdf2 \
-      -pass pass:\"\$BACKUP_ENCRYPTION_KEY\" -in /data/backups/$(basename "$LATEST") \
+      -pass env:BACKUP_ENCRYPTION_KEY -in /data/backups/$(basename "$LATEST") \
       | tar tzf - | grep -qx db.sqlite3" \
     && echo "BACKUP_VERIFIED: archive decrypts and contains db.sqlite3" ;; \
   *) \
@@ -492,7 +498,7 @@ on_vm "set -e; DEV=/dev/disk/by-id/google-$DISK_NAME; \
 # -a preserves ownership, which vaultwarden expects to be unchanged.
 STACK_DOWN=1
 if ! on_vm "$COMPOSE_SRC set -e; cd ~/bitwarden_gcloud && compose down; \
-  echo 'copying deployment (excluding local backups, which are already offsite)'; \
+  echo 'copying deployment (local backups follow in Step 7)'; \
   sudo rsync -a --delete --exclude 'bitwarden/backups/' ~/bitwarden_gcloud/ $MOUNT/bitwarden_gcloud/; \
   sudo mkdir -p $MOUNT/bitwarden_gcloud/bitwarden/backups; \
   echo '--- verifying the copy ---'; \
@@ -592,8 +598,19 @@ gcloud compute instances add-metadata "$INSTANCE" --zone "$ZONE" \
 	--metadata-from-file user-data="$CC" \
 	--metadata cos-update-strategy=update_enabled
 echo "cloud-config applied. /etc is tmpfs on COS, so this is what reapplies it every boot."
-gcloud compute instances remove-metadata "$INSTANCE" --zone "$ZONE" --keys startup-script >/dev/null 2>&1 \
-	&& echo "removed the legacy startup-script reboot watcher, now handled by the timer" || true
+OLD_STARTUP=$(mktemp)
+gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
+	--format='value(metadata.items.startup-script)' > "$OLD_STARTUP" 2>/dev/null || true
+if grep -q 'block_until_reboot_is_needed' "$OLD_STARTUP"; then
+	STARTUP_REMOVED=1
+	if gcloud compute instances remove-metadata "$INSTANCE" --zone "$ZONE" --keys startup-script >/dev/null 2>&1; then
+		echo "removed the legacy startup-script reboot watcher, now handled by the timer"
+	else
+		STARTUP_REMOVED=0
+	fi
+elif grep -q '[^[:space:]]' "$OLD_STARTUP"; then
+	echo "kept the startup-script metadata: it is not the old reboot watcher. Check that it does not start the stack itself." >&2
+fi
 
 say "Step 6/7: reboot and verify the mount returns"
 confirm "Reboot $INSTANCE now to prove the mount survives?"
@@ -736,20 +753,33 @@ confirm "Remove the old copy and create the symlink?"
 # sudo for the removal, not for the symlink: attachments, the RSA keys and
 # Caddy's certificate store are written by containers running as root, so the
 # invoking user cannot delete them. The link itself should belong to the user.
-on_vm "set -e; sudo rm -rf ~/bitwarden_gcloud; ln -s $MOUNT/bitwarden_gcloud ~/bitwarden_gcloud; ls -ld ~/bitwarden_gcloud"
+# Local backups were left out of the copy to keep the vault's downtime short.
+# Move them now, or set them aside if the data disk has no room.
+on_vm "set -e; B=~/bitwarden_gcloud/bitwarden/backups; \
+  if sudo test -d \$B && [ -n \"\$(sudo ls -A \$B)\" ]; then \
+    NEED=\$(sudo du -sm \$B | cut -f1); FREE=\$(df -Pm $MOUNT | awk 'NR==2 {print \$4}'); \
+    if [ \$((NEED + 512)) -lt \"\$FREE\" ]; then \
+      sudo rsync -a \$B/ $MOUNT/bitwarden_gcloud/bitwarden/backups/; echo \"moved local backups (\$NEED MB) to the data disk\"; \
+    else \
+      sudo mv \$B ~/bwgc-local-backups; echo \"local backups (\$NEED MB) do not fit on the data disk; kept in ~/bwgc-local-backups\"; \
+    fi; \
+  fi; \
+  sudo rm -rf ~/bitwarden_gcloud; ln -s $MOUNT/bitwarden_gcloud ~/bitwarden_gcloud; ls -ld ~/bitwarden_gcloud"
 
 # Anything else left over is reported rather than removed. It is not this
 # script's to delete.
-STRAY=$(on_vm "for d in ~/data ~/refresh-safety; do [ -e \"\$d\" ] && printf '  %s  %s\n' \"\$(sudo du -sh \$d 2>/dev/null | cut -f1)\" \"\$d\"; done" | tr -d '\r')
+STRAY=$(on_vm "for d in ~/data ~/refresh-safety ~/bwgc-local-backups; do [ -e \"\$d\" ] && printf '  %s  %s\n' \"\$(sudo du -sh \$d 2>/dev/null | cut -f1)\" \"\$d\"; done" | tr -d '\r')
 if [ -n "$STRAY" ]; then
 	cat <<EOF
 
-Other directories are still in the home directory. This script did not create
-them and will not remove them:
+Other directories are still in the home directory. This script will not remove
+them:
 
 $STRAY
 
 ~/data is usually a relic of an earlier data-disk attempt. Check before deleting.
+~/bwgc-local-backups is on the boot disk, which upgrade-cos.sh deletes. Copy
+what you need from it first.
 EOF
 fi
 
