@@ -65,6 +65,7 @@ while [ $# -gt 0 ]; do
 	*) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
 	esac
 done
+check_reboot_time "$REBOOT_TIME"
 
 if [ "$PRINT_ONLY" -eq 1 ]; then
 	emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME"
@@ -169,6 +170,20 @@ EOF
 fi
 
 install_compose_helper
+
+STACK_DOWN=0
+restart_on_disk() {
+	[ "$STACK_DOWN" -eq 1 ] || return 0
+	cat >&2 <<EOF
+
+Stopped before the reboot. Starting the vault from $MOUNT/bitwarden_gcloud so it
+is not left offline. It is not remounted at boot until this script finishes, so
+run it again to complete the migration.
+EOF
+	on_vm "$COMPOSE_SRC cd $MOUNT/bitwarden_gcloud && compose up -d" || \
+		echo "Could not restart the vault. On the instance: cd $MOUNT/bitwarden_gcloud && docker-compose up -d" >&2
+}
+trap restart_on_disk EXIT
 
 
 # Two different states look alike here. The copy is on the disk either way; what
@@ -527,8 +542,11 @@ script starts the copy again from scratch.
 EOF
 	on_vm "$COMPOSE_SRC cd ~/bitwarden_gcloud && compose up -d" || \
 		echo "Could not restart the vault automatically. Do it by hand: cd ~/bitwarden_gcloud && docker-compose up -d" >&2
+	on_vm "cd /; sudo rm -rf $MOUNT/bitwarden_gcloud; sudo umount $MOUNT" || \
+		echo "Could not remove the partial copy. Before re-running, on the instance: sudo rm -rf $MOUNT/bitwarden_gcloud && sudo umount $MOUNT" >&2
 	exit 1
 fi
+STACK_DOWN=1
 
 # rsync -a kept the modes a clone and a copied .env.template have, which the
 # home directory used to shield. On the data disk nothing above the deployment
@@ -626,6 +644,7 @@ confirm "Reboot $INSTANCE now to prove the mount survives?"
 BOOT_ID=$(on_vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '\r')
 # ssh dies with the host it is running on, so a non-zero exit here is the
 # reboot working rather than a failure. The boot id below is what proves it.
+STACK_DOWN=0
 on_vm 'sync; sudo systemctl reboot' >/dev/null 2>&1 || :
 echo "waiting for the instance to come back..."
 # Tunable so the test harness does not wait five minutes for a mocked host.

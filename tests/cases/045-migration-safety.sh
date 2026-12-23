@@ -30,6 +30,12 @@ assert_contains "$mig" "Finish the interrupted migration?" "offers to finish an 
 assert_contains "$mig" 'RESUME=0'                 "a normal run does not take the resume path"
 assert_contains "$mig" 'if [ "$RESUME" -eq 0 ]; then' "the copy steps are skipped when resuming"
 
+# A failed copy must not leave a mounted partial copy that a re-run resumes from.
+assert_contains "$mig" "sudo rm -rf \$MOUNT/bitwarden_gcloud; sudo umount \$MOUNT" \
+	"a failed copy removes the partial copy and unmounts the disk"
+# Declining a prompt after the copy must not leave the vault stopped.
+assert_contains "$mig" "trap restart_on_disk EXIT" "an exit before the reboot restarts the vault"
+
 # The old instructions built a 30 GB boot disk, so the free-tier arithmetic has
 # to use the disk the instance actually has.
 assert_contains "$mig" "disks describe" "reads the real boot disk size"
