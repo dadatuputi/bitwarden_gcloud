@@ -100,10 +100,16 @@ case "$1 $2" in
 	case "$3" in
 	create) [ "${MOCK_FAIL_CREATE:-0}" = "1" ] && { echo "ERROR: ZONE_RESOURCE_POOL_EXHAUSTED" >&2; exit 1; } ;;
 	describe)
-		# A failed create leaves no instance unless MOCK_CREATE_LANDED says it
-		# went through on Google's side anyway.
-		if [ "${MOCK_FAIL_CREATE:-0}" = "1" ] && [ "$4" = "${MOCK_NEW_INSTANCE:-vault-old-129}" ] \
-			&& [ "${MOCK_CREATE_LANDED:-0}" != "1" ]; then exit 1; fi
+		# A replacement (<name>-<milestone>) exists once created, or when
+		# MOCK_NEW_EXISTS says it was there before. A failed create leaves none
+		# unless MOCK_CREATE_LANDED says it went through on Google's side.
+		case "$4" in *-[0-9][0-9][0-9])
+			made=0
+			grep -q "^compute instances create $4 " "$GCLOUD_LOG" 2>/dev/null && made=1
+			[ "${MOCK_FAIL_CREATE:-0}" = "1" ] && [ "${MOCK_CREATE_LANDED:-0}" != "1" ] && made=0
+			[ "${MOCK_NEW_EXISTS:-0}" = "1" ] && made=1
+			[ "$made" = 1 ] || exit 1 ;;
+		esac
 		# Answer by the --format asked for, so carry-over of tags, scopes and
 		# service account is actually exercised rather than silently skipped.
 		FMT=""

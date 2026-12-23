@@ -69,10 +69,10 @@ run_upgrade --reboot-time 04:15
 unset MOCK_USER_DATA
 assert_contains "$OUTPUT" "reboot window    04:15" "unless --reboot-time is given"
 
-MOCK_AC_NAME=''
-export MOCK_AC_NAME
+MOCK_AC_NAME='' MOCK_NATIP=''
+export MOCK_AC_NAME MOCK_NATIP
 run_upgrade
-unset MOCK_AC_NAME
+unset MOCK_AC_NAME MOCK_NATIP
 assert_contains "$CALLS" "--no-address" "an instance with no external IP gets none on the replacement"
 run_upgrade
 assert_not_contains "$CALLS" "--no-address" "and one with an external IP keeps one"
@@ -121,6 +121,15 @@ assert_contains "$OUTPUT" "vault-old-129 exists even though its creation reporte
 	"a create that went through despite its error is reported"
 assert_not_contains "$CALLS" "instances start vault-old " "and the old instance is not started against the same disk"
 assert_not_contains "$CALLS" "attach-disk vault-old " "nor is the disk taken back"
+assert_contains "$OUTPUT" "gcloud compute instances attach-disk vault-old --disk bwgc-data" \
+	"but the commands to go back are printed"
+
+MOCK_NEW_EXISTS=1
+export MOCK_NEW_EXISTS
+run_upgrade
+unset MOCK_NEW_EXISTS
+assert_status "$UPGRADE_STATUS" 1 "a replacement name that is already taken is refused"
+assert_not_contains "$CALLS" "backup.sh" "before anything runs"
 
 MOCK_LOGIN=someoneelse
 export MOCK_LOGIN

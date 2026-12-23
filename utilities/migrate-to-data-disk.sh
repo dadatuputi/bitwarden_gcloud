@@ -599,9 +599,10 @@ gcloud compute instances add-metadata "$INSTANCE" --zone "$ZONE" \
 	--metadata cos-update-strategy=update_enabled
 echo "cloud-config applied. /etc is tmpfs on COS, so this is what reapplies it every boot."
 OLD_STARTUP=$(mktemp)
-gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
-	--format='value(metadata.items.startup-script)' > "$OLD_STARTUP" 2>/dev/null || true
-if grep -q 'block_until_reboot_is_needed' "$OLD_STARTUP"; then
+if ! gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
+	--format='value(metadata.items.startup-script)' > "$OLD_STARTUP" 2>/dev/null; then
+	echo "could not read the startup-script metadata; left as it is." >&2
+elif grep -qE 'block_until_reboot_is_needed|reboot-on-update' "$OLD_STARTUP"; then
 	STARTUP_REMOVED=1
 	if gcloud compute instances remove-metadata "$INSTANCE" --zone "$ZONE" --keys startup-script >/dev/null 2>&1; then
 		echo "removed the legacy startup-script reboot watcher, now handled by the timer"
@@ -756,7 +757,7 @@ confirm "Remove the old copy and create the symlink?"
 # Local backups were left out of the copy to keep the vault's downtime short.
 # Move them now, or set them aside if the data disk has no room.
 on_vm "set -e; B=~/bitwarden_gcloud/bitwarden/backups; \
-  if sudo test -d \$B && [ -n \"\$(sudo ls -A \$B)\" ]; then \
+  if [ ! -L ~/bitwarden_gcloud ] && sudo test -d \$B && [ -n \"\$(sudo ls -A \$B)\" ]; then \
     NEED=\$(sudo du -sm \$B | cut -f1); FREE=\$(df -Pm $MOUNT | awk 'NR==2 {print \$4}'); \
     if [ \$((NEED + 512)) -lt \"\$FREE\" ]; then \
       sudo rsync -a \$B/ $MOUNT/bitwarden_gcloud/bitwarden/backups/; echo \"moved local backups (\$NEED MB) to the data disk\"; \

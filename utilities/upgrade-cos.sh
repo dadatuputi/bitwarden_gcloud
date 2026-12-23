@@ -175,6 +175,10 @@ fi
 echo "image in $ZONE: $IMAGE_NAME"
 
 [ -n "$NEW_INSTANCE" ] || NEW_INSTANCE="${INSTANCE}-${MILESTONE}"
+if gcloud compute instances describe "$NEW_INSTANCE" --zone "$ZONE" >/dev/null 2>&1; then
+	echo "$NEW_INSTANCE already exists. Delete it, or name another with --new-instance. Nothing has been changed." >&2
+	exit 1
+fi
 
 CURRENT=$(on_vm "$INSTANCE" 'grep -h ^VERSION= /etc/os-release | cut -d= -f2' 2>/dev/null | tr -d '\r' || echo unknown)
 
@@ -394,7 +398,7 @@ NO_SCOPES=
 [ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SA" ] && NO_SA=1
 [ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SCOPES" ] && NO_SCOPES=1
 NO_ADDRESS=
-[ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_AC_NAME" ] && NO_ADDRESS=1
+[ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_AC_NAME" ] && [ -z "$OLD_NATIP" ] && NO_ADDRESS=1
 
 if [ "$REBOOT_TIME_SET" -eq 0 ]; then
 	OLD_REBOOT=$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
@@ -518,10 +522,25 @@ new_exists() {
 	gcloud compute instances describe "$NEW_INSTANCE" --zone "$ZONE" >/dev/null 2>&1 || return 1
 	cat <<EOF
 
-$NEW_INSTANCE exists even though its creation reported an error, and it holds
-$DISK_NAME. Check it with: gcloud compute instances describe $NEW_INSTANCE --zone $ZONE
-If it is not serving, delete it and re-run.
+$NEW_INSTANCE exists even though its creation reported an error. If it comes up
+and serves the vault, keep it. If not, delete it:
+
+    gcloud compute instances delete $NEW_INSTANCE --zone $ZONE
 EOF
+	if [ "$PHASE" = deleted ]; then
+		echo "and then build it by hand as below."
+		print_rebuild
+		return 0
+	fi
+	cat <<EOF
+
+and then put $INSTANCE back on $DISK_NAME (it was left stopped, since both
+cannot use the disk):
+
+EOF
+	[ -z "${IP_RELEASED:-}" ] || echo "    gcloud compute instances add-access-config $INSTANCE --zone $ZONE --access-config-name '$OLD_AC_NAME' --address $OLD_NATIP${OLD_TIER:+ --network-tier $OLD_TIER}"
+	echo "    gcloud compute instances attach-disk $INSTANCE --disk $DISK_NAME --device-name $DISK_NAME --zone $ZONE"
+	echo "    gcloud compute instances start $INSTANCE --zone $ZONE"
 }
 on_exit() {
 	set +e

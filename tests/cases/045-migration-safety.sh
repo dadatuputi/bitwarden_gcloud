@@ -44,10 +44,11 @@ assert_contains "$mig" "exit 129' HUP" "so does a dropped session, logging where
 assert_contains "$mig" ".bwgc-copying" "an unfinished copy is marked, so a re-run copies again instead of resuming"
 assert_contains "$mig" "Not copying over it." "an existing deployment on the disk is never overwritten"
 assert_contains "$upg" "trap 'on_exit" "the upgrade puts the old instance back on an early exit"
-assert_contains "$mig" "block_until_reboot_is_needed' \"\$OLD_STARTUP\"" "only the old reboot watcher's startup-script is removed"
+assert_contains "$mig" "block_until_reboot_is_needed|reboot-on-update' \"\$OLD_STARTUP\"" "only the old reboot watcher's startup-script is removed"
 assert_contains "$mig" "startup-script=\"\$OLD_STARTUP\"" "and a roll back puts it back"
 assert_contains "$mig" "moved local backups" "local backups are moved to the data disk, not deleted"
 assert_contains "$mig" "~/bwgc-local-backups" "or set aside when they do not fit"
+assert_contains "$mig" "[ ! -L ~/bitwarden_gcloud ]" "but never when the old path already points at the data disk"
 for s_ in "$mig" "$upg"; do
 	assert_not_contains "$s_" "pass pass:" "the backup key never goes on a command line"
 done
