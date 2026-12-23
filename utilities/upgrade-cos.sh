@@ -484,37 +484,8 @@ CC=$(mktemp)
 emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME" > "$CC"
 
 PHASE=
-on_exit() {
-	set +e
-	case "$PHASE" in
-	down)
-		echo ""
-		echo "Stopped before the replacement existed. Bringing $INSTANCE back up."
-		if [ -n "${IP_RELEASED:-}" ]; then
-			gcloud compute instances add-access-config "$INSTANCE" --zone "$ZONE" \
-				--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP"
-		fi
-		if [ "$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(status)')" = RUNNING ]; then
-			if on_vm "$INSTANCE" "mountpoint -q $MOUNT || sudo mount -t ext4 -o discard,defaults /dev/disk/by-id/google-$DISK_NAME $MOUNT; sudo systemctl start bwgc.service bwgc-supervise.timer"; then
-				echo "The vault is running again on $INSTANCE. Fix the cause and re-run."
-			else
-				echo "Could not restart the vault on $INSTANCE. On the instance: sudo systemctl start bwgc.service bwgc-supervise.timer"
-			fi
-			return
-		fi
-		if ! gcloud compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(disks[].deviceName)' | grep -q "$DISK_NAME"; then
-			gcloud compute instances attach-disk "$INSTANCE" --disk "$DISK_NAME" \
-				--device-name "$DISK_NAME" --zone "$ZONE" || \
-				echo "Could not reattach $DISK_NAME. Attach it (device name $DISK_NAME) before starting $INSTANCE."
-		fi
-		if gcloud compute instances start "$INSTANCE" --zone "$ZONE"; then
-			echo "$INSTANCE is starting on its old milestone; cloud-init mounts $DISK_NAME and starts the vault. Fix the cause and re-run."
-		else
-			echo "Could not start $INSTANCE. Start it by hand once $DISK_NAME is attached."
-		fi
-		;;
-	deleted)
-		cat <<EOF
+print_rebuild() {
+	cat <<EOF
 
 $INSTANCE is deleted and $NEW_INSTANCE was not built. Your vault is intact on
 $DISK_NAME, and a backup is in $LOCAL_BACKUP_DIR. Build the replacement by hand:
@@ -528,7 +499,39 @@ $DISK_NAME, and a backup is in $LOCAL_BACKUP_DIR. Build the replacement by hand:
 
 The files named there are temporary; copy them somewhere safe first.
 EOF
+}
+on_exit() {
+	set +e
+	case "$PHASE" in
+	down)
+		echo ""
+		echo "Stopped before the replacement existed. Bringing $INSTANCE back up."
+		# stop waits for any stop, detach or delete still running on Google's side.
+		if ! gcloud compute instances describe "$INSTANCE" --zone "$ZONE" >/dev/null 2>&1; then
+			print_rebuild
+			return
+		fi
+		gcloud compute instances stop "$INSTANCE" --zone "$ZONE" >/dev/null
+		if ! gcloud compute instances describe "$INSTANCE" --zone "$ZONE" >/dev/null 2>&1; then
+			print_rebuild
+			return
+		fi
+		if [ -n "${IP_RELEASED:-}" ]; then
+			gcloud compute instances add-access-config "$INSTANCE" --zone "$ZONE" \
+				--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP"
+		fi
+		if ! gcloud compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(disks[].deviceName)' | grep -q "$DISK_NAME"; then
+			gcloud compute instances attach-disk "$INSTANCE" --disk "$DISK_NAME" \
+				--device-name "$DISK_NAME" --zone "$ZONE" || \
+				echo "Could not reattach $DISK_NAME. Attach it (device name $DISK_NAME) before starting $INSTANCE."
+		fi
+		if gcloud compute instances start "$INSTANCE" --zone "$ZONE"; then
+			echo "$INSTANCE is starting on its old milestone; cloud-init mounts $DISK_NAME and starts the vault. Fix the cause and re-run."
+		else
+			echo "Could not start $INSTANCE. Start it by hand once $DISK_NAME is attached."
+		fi
 		;;
+	deleted) print_rebuild ;;
 	esac
 }
 RECOVERY_LOG="$LOCAL_BACKUP_DIR/upgrade-recovery.log"
