@@ -51,6 +51,9 @@ assert_contains "$mig" "~/bwgc-local-backups" "or set aside when they do not fit
 assert_contains "$mig" "[ ! -L ~/bitwarden_gcloud ]" "but never when the old path already points at the data disk"
 for s_ in "$mig" "$upg"; do
 	assert_not_contains "$s_" "pass pass:" "the backup key never goes on a command line"
+	assert_contains "$s_" "docker exec backup sh -c '\"'\"'[ -n \"\$BACKUP_ENCRYPTION_KEY\" ]" \
+		"whether backups are encrypted is asked of the backup container, which sees the key without quotes"
+	assert_contains "$s_" "*.aes256) BACKUP_ENC=yes" "and the downloaded archive's name has the last word"
 done
 first_confirm=$(printf '%s' "$upg" | grep -n 'confirm "Stop $INSTANCE and delete it' | cut -d: -f1)
 first_stop=$(printf '%s' "$upg" | grep -n 'gcloud compute instances stop' | head -1 | cut -d: -f1)

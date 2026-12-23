@@ -310,7 +310,7 @@ make_private_body | on_vm "$INSTANCE" "sudo env DIR=$MOUNT/bitwarden_gcloud sh -
 # it. Only a backup that cannot be taken stops the run.
 BACKUP_ENC=no
 BACKUP_HAS_ENV=no
-on_vm "$INSTANCE" 'grep -qE "^BACKUP_ENCRYPTION_KEY=." '"$MOUNT"'/bitwarden_gcloud/.env' >/dev/null 2>&1 && BACKUP_ENC=yes
+on_vm "$INSTANCE" 'docker exec backup sh -c '"'"'[ -n "$BACKUP_ENCRYPTION_KEY" ]'"'"'' >/dev/null 2>&1 && BACKUP_ENC=yes
 on_vm "$INSTANCE" 'grep -qE "^BACKUP_ENV=true" '"$MOUNT"'/bitwarden_gcloud/.env' >/dev/null 2>&1 && BACKUP_HAS_ENV=yes
 
 echo
@@ -356,6 +356,7 @@ REMOTE_BACKUP=$(on_vm "$INSTANCE" "ls -t $MOUNT/bitwarden_gcloud/bitwarden/backu
 if [ -n "$REMOTE_BACKUP" ]; then
 	gcloud compute scp "${SSH_USER:+$SSH_USER@}$INSTANCE:$REMOTE_BACKUP" "$LOCAL_BACKUP_DIR/" --zone "$ZONE"
 	echo "backup pulled to $LOCAL_BACKUP_DIR/$(basename "$REMOTE_BACKUP")"
+	case $REMOTE_BACKUP in *.aes256) BACKUP_ENC=yes ;; *) BACKUP_ENC=no ;; esac
 	echo "KEEP THIS until the new instance is confirmed working from a real client."
 	if [ "$BACKUP_ENC" = yes ]; then
 		echo "It is encrypted with BACKUP_ENCRYPTION_KEY from your .env. Without that key it is useless -- record it now."
