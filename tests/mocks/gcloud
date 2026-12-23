@@ -104,6 +104,10 @@ case "$1 $2" in
 		FMT=""
 		for a in "$@"; do case "$a" in --format=*) FMT="${a#--format=}" ;; esac; done
 		case "$FMT" in
+		*'accessConfigs[0].name'*) printf 'external-nat\n' ;;
+		*networkTier*)             printf '%s\n' "${MOCK_TIER-STANDARD}" ;;
+		*'metadata.items[].key'*)  printf 'user-data;enable-oslogin;cos-update-strategy\n' ;;
+		*metadata.items.enable-oslogin*) printf 'TRUE\n' ;;
 		*tags.items*)              printf '%s\n' "${MOCK_TAGS-http-server;https-server}" ;;
 		*scopes*)                  printf '%s\n' "${MOCK_SCOPES-https://www.googleapis.com/auth/compute.readonly}" ;;
 		*serviceAccounts*email*)   printf '%s\n' "${MOCK_SA-123-compute@developer.gserviceaccount.com}" ;;

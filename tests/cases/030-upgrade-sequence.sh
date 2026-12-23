@@ -48,6 +48,23 @@ assert_contains "$CALLS" "id -u tester" "the owner's uid is looked up on the rep
 assert_before "$CALLS" "-uid \$OU -exec chown -h \$NU" "install-alias.sh" \
 	"the owner's files are re-owned before the shell setup needs them"
 
+assert_contains "$CALLS" "systemctl stop bwgc-supervise.timer bwgc.service" \
+	"the supervisor is stopped so it cannot restart the stack before the unmount"
+assert_contains "$CALLS" ",enable-oslogin=" "other instance metadata is carried over"
+assert_contains "$CALLS" "--network-tier STANDARD" "the network tier is carried over"
+assert_not_contains "$CALLS" "delete-access-config" "delete-first leaves the address to the delete"
+
+MOCK_SA='' MOCK_SCOPES=''
+export MOCK_SA MOCK_SCOPES
+run_upgrade
+unset MOCK_SA MOCK_SCOPES
+assert_contains "$CALLS" "--no-service-account --no-scopes" \
+	"an instance with no service account gets none on the replacement"
+
+run_upgrade --reboot-time 06:00:00
+assert_status "$UPGRADE_STATUS" 2 "a reboot time that is not HH:MM is refused"
+assert_not_contains "$CALLS" "instances stop" "before anything is stopped"
+
 MOCK_DEPLOY_OWNER='x;rm -rf /'
 export MOCK_DEPLOY_OWNER
 run_upgrade
@@ -60,6 +77,8 @@ run_upgrade --overlap
 assert_status "$UPGRADE_STATUS" 0 "--overlap run succeeds"
 assert_before "$CALLS" "instances create vault-old-129" "instances delete vault-old" \
 	"--overlap creates the replacement before deleting the old instance"
+assert_before "$CALLS" "delete-access-config vault-old" "instances create vault-old-129" \
+	"--overlap frees the reserved address from the stopped instance first"
 
 # --- --keep-old: no deletion at all ---------------------------------------
 run_upgrade --keep-old

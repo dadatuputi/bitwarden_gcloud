@@ -56,7 +56,9 @@ journalctl -u bwgc.service -u bwgc-supervise.service --no-pager | grep bwgc:
 ```
 
 This prints the cloud-config and the `gcloud` command to apply it. It installs
-nothing itself, for the reasons above. Run it from Cloud Shell.
+nothing itself, for the reasons above. Run it from Cloud Shell. The same
+cloud-config mounts the vault data disk, so it is for a deployment that is
+already on one; `migrate-to-data-disk.sh` applies it during the migration.
 
 Verify after the reboot that applies it:
 
