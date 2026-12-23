@@ -377,15 +377,16 @@ say "Step 2: seed the vault"
 # missing from a fresh, empty vault, and a file among the attachments.
 # Vaultwarden 1.37 dropped the one-step /identity/accounts/register (404) for
 # the clients' two-step flow: send-verification-email returns a token in the
-# body when no mail is configured, and register/finish takes it.
+# body when no mail is configured, and register/finish takes it. 1.38 also
+# requires the account's key pair.
 token=$(on_q "$INSTANCE" "docker exec backup curl -s -X POST http://bitwarden:80/identity/accounts/register/send-verification-email \
   -H 'Content-Type: application/json' \
   -d '{\"email\":\"$SEED_EMAIL\",\"name\":\"e2e\"}'")
 out=$(on_q "$INSTANCE" "docker exec backup curl -s -o /tmp/register.out -w '%{http_code}' -X POST http://bitwarden:80/identity/accounts/register/finish \
   -H 'Content-Type: application/json' \
-  -d '{\"email\":\"$SEED_EMAIL\",\"emailVerificationToken\":\"$token\",\"masterPasswordHash\":\"e2e-fixture-not-a-real-hash-0000000000000000\",\"userSymmetricKey\":\"2.e2e-fixture|e2e-fixture|e2e-fixture\",\"kdf\":0,\"kdfIterations\":600000}'")
+  -d '{\"email\":\"$SEED_EMAIL\",\"emailVerificationToken\":\"$token\",\"masterPasswordHash\":\"e2e-fixture-not-a-real-hash-0000000000000000\",\"userSymmetricKey\":\"2.e2e-fixture|e2e-fixture|e2e-fixture\",\"userAsymmetricKeys\":{\"publicKey\":\"e2e-fixture\",\"encryptedPrivateKey\":\"2.e2e-fixture|e2e-fixture|e2e-fixture\"},\"kdf\":0,\"kdfIterations\":600000}'")
 expect "$out" 200 "an account is registered through the API (HTTP status)"
-[ "$out" = 200 ] || { echo "       verification token: ${token:-<empty>}"; on_q "$INSTANCE" 'docker exec backup cat /tmp/register.out' | head -c 600 | sed 's/^/       /'; echo; }
+[ "$out" = 200 ] || { on_q "$INSTANCE" 'docker exec backup cat /tmp/register.out' | head -c 600 | sed 's/^/       /'; echo; }
 out=$(on_q "$INSTANCE" 'docker exec backup sqlite3 /data/db.sqlite3 "select email from users"')
 expect "$out" "$SEED_EMAIL" "the account is in the database"
 write_marker() { on "$INSTANCE" "sudo mkdir -p ~/bitwarden_gcloud/bitwarden/attachments && printf '%s' '$ID' | sudo tee ~/bitwarden_gcloud/bitwarden/attachments/e2e-marker >/dev/null"; }
