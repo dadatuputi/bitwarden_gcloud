@@ -6,8 +6,6 @@ for script in "$ROOT/utilities/migrate-to-data-disk.sh" "$ROOT/utilities/upgrade
 	src=$(cat "$script")
 
 	assert_contains "$src" "COMPOSE_HELPER=" "$rel installs a compose helper on the instance"
-	assert_contains "$src" "docker compose version >/dev/null" "$rel probes for the compose plugin"
-	assert_contains "$src" "docker:cli compose" "$rel falls back to the containerised compose"
 
 	# No remote command may invoke the aliased name. Mentions in prose telling a
 	# human what to type are fine, so only executable positions count.
@@ -83,7 +81,10 @@ assert_not_contains "$mig" '[ -e \"$MOUNT/bitwarden_gcloud'  "requires regular f
 # Running compose through the ~/bitwarden_gcloud symlink must resolve to the
 # same paths the containers were created with, or every switch between the
 # symlink and the real path recreates the stack.
-for script in "$ROOT/utilities/migrate-to-data-disk.sh" "$ROOT/utilities/upgrade-cos.sh" "$ROOT/utilities/install-alias.sh"; do
+lib=$(cat "$ROOT/utilities/lib-bwgc-cloudinit.sh")
+assert_contains "$lib" "docker compose version >/dev/null" "the shared compose helper probes for the compose plugin"
+assert_contains "$lib" "docker:cli compose" "and falls back to the containerised compose"
+for script in "$ROOT/utilities/lib-bwgc-cloudinit.sh" "$ROOT/utilities/install-alias.sh"; do
 	rel=${script#"$ROOT"/}
 	assert_contains "$(cat "$script")" 'pwd -P' "$rel resolves symlinks before invoking compose"
 done

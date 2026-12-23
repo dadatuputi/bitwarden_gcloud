@@ -19,8 +19,8 @@
 #
 # With CF_TUNNEL_TOKEN, CF_DNS_TOKEN, CF_ZONE_ID and CF_TEST_HOSTNAME in the
 # environment, the switches are also checked from outside: the vault is
-# fetched through Cloudflare on the tunnel path, and over a real Let's Encrypt
-# certificate on the Caddy path. Without them, the tunnel gets a token that
+# fetched through Cloudflare on the tunnel path, and over a Let's Encrypt
+# staging certificate on the Caddy path. Without them, the tunnel gets a token that
 # connects to nothing, Caddy issues itself an internal certificate, and the
 # checks stop at the instance's own address.
 #
@@ -469,7 +469,10 @@ via_cloudflare() {
 	[ -n "$CF_EDGE" ] || CF_EDGE=${r#* }
 }
 # Over a real certificate, straight at the instance.
-via_letsencrypt() { [ "$(curl -s --max-time 20 -o /dev/null -w '%{http_code}' --resolve "$DOMAIN:443:$1" "https://$DOMAIN/alive")" = 200 ]; }
+# Production allows 5 certificates per hostname per week, fewer than a day of runs.
+ACME_STAGING=https://acme-staging-v02.api.letsencrypt.org/directory
+STAGING_ROOTS="$WORK/le-staging-roots.pem"
+via_letsencrypt() { [ "$(curl -s --max-time 20 --cacert "$STAGING_ROOTS" -o /dev/null -w '%{http_code}' --resolve "$DOMAIN:443:$1" "https://$DOMAIN/alive")" = 200 ]; }
 
 switch_to_tunnel() { # switch_to_tunnel <instance> <token>
 	# The token goes over stdin, not in the command line.
@@ -484,7 +487,7 @@ switch_to_tunnel() { # switch_to_tunnel <instance> <token>
   sudo systemctl start bwgc-supervise.timer"
 }
 
-switch_to_caddy() { # switch_to_caddy <instance>
+switch_to_caddy() { # switch_to_caddy <instance> [acme-ca]
 	# "Going back to Caddy", as the wiki has it: supervisor off, down under
 	# the tunnel file set, then the two lines out of .env, then up.
 	on "$1" "set -e; cd $DEPLOY; . ~/.bwgc-compose.sh; \
@@ -494,6 +497,10 @@ switch_to_caddy() { # switch_to_caddy <instance>
   sed -i '/^COMPOSE_FILE=/d; /^TUNNEL_TOKEN=/d' .env; \
   [ \"\$(grep -cE '^(COMPOSE_FILE|TUNNEL_TOKEN)=' .env)\" = 0 ]; \
   grep -q '^EMAIL=.' .env; \
+  if [ -n \"$2\" ] && ! grep -q acme_ca caddy/Caddyfile; then \
+    { printf '{\\n\\tacme_ca %s\\n}\\n\\n' \"$2\"; cat caddy/Caddyfile; } > /tmp/Caddyfile.e2e; \
+    cat /tmp/Caddyfile.e2e > caddy/Caddyfile; \
+  fi; \
   docker-compose up -d >/dev/null 2>&1; \
   sudo systemctl start bwgc-supervise.timer"
 }
@@ -550,7 +557,8 @@ password=$CF_DNS_TOKEN
 $CF_TEST_HOSTNAME
 EOF
 fi
-must "the stack is switched back to the Caddy file set" switch_to_caddy "$NEW_INSTANCE"
+if tier2; then caddy_ca=$ACME_STAGING; else caddy_ca=; fi
+must "the stack is switched back to the Caddy file set" switch_to_caddy "$NEW_INSTANCE" "$caddy_ca"
 must "ports 80 and 443 are opened with the http-server/https-server tags" open_ports "$NEW_INSTANCE"
 IP=$(external_ip "$NEW_INSTANCE")
 expect "$(containers "$NEW_INSTANCE")" "backup bitwarden countryblock ddns fail2ban proxy watchtower " "caddy: the seven containers run and cloudflared is gone"
@@ -579,8 +587,13 @@ expect "$srv" hidden "caddy: the Server header is removed"
 expect "$(http_code --resolve "$DOMAIN:443:$IP" "https://$DOMAIN/alive")" 200 "caddy: the vault answers from outside at $IP:443"
 expect "$(http_code "http://$IP/")" 308 "caddy: port 80 redirects to https"
 if tier2; then
-	if wait_for "a Let's Encrypt certificate" 240 via_letsencrypt "$IP"; then le_ok=yes; else le_ok=no; fi
-	expect "$le_ok" yes "caddy: the vault answers at $DOMAIN with a certificate a client trusts"
+	curl -fsSL https://letsencrypt.org/certs/staging/letsencrypt-stg-root-x1.pem \
+		https://letsencrypt.org/certs/staging/letsencrypt-stg-root-x2.pem > "$STAGING_ROOTS"
+	if wait_for "a Let's Encrypt staging certificate" 240 via_letsencrypt "$IP"; then le_ok=yes; else le_ok=no; fi
+	expect "$le_ok" yes "caddy: the vault answers at $DOMAIN with a certificate from Let's Encrypt (staging)"
+	if [ "$le_ok" = no ]; then
+		on_q "$NEW_INSTANCE" "docker logs proxy 2>&1 | grep -iE 'error|acme|rate' | tail -15" || true
+	fi
 	# ddns must have accepted the token and found the record current.
 	ddlog=$(on_q "$NEW_INSTANCE" 'docker logs ddns 2>&1 | tail -20')
 	case "$ddlog" in *SUCCESS*|*skipped*|*"IP address"*) dd=ok ;; *) dd=none ;; esac

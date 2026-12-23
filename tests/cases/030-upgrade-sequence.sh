@@ -45,7 +45,7 @@ assert_contains "$CALLS" "cos-update-strategy=update_enabled" \
 assert_before "$CALLS" "stat -c %U /mnt/disks/bwgc/bitwarden_gcloud" "instances delete vault-old" \
 	"the deployment's owner is read before the old instance is deleted"
 assert_contains "$CALLS" "id -u tester" "the owner's uid is looked up on the replacement"
-assert_before "$CALLS" "-uid \$OU -exec chown -h \$NU" "install-alias.sh" \
+assert_before "$CALLS" "-uid \$OU -exec chown -h \$NU" "ssh vault-old-129 --zone us-central1-a --command cat > ~/.bwgc-compose.sh" \
 	"the owner's files are re-owned before the shell setup needs them"
 
 assert_contains "$CALLS" "systemctl stop bwgc-supervise.timer bwgc-supervise.service bwgc.service" \
@@ -79,12 +79,35 @@ assert_before "$CALLS" "instances create vault-old-129" "instances delete vault-
 	"--overlap creates the replacement before deleting the old instance"
 assert_before "$CALLS" "delete-access-config vault-old" "instances create vault-old-129" \
 	"--overlap frees the reserved address from the stopped instance first"
-MOCK_FAIL_CREATE=1
-export MOCK_FAIL_CREATE
+MOCK_FAIL_CREATE=1 MOCK_STATUS=TERMINATED
+export MOCK_FAIL_CREATE MOCK_STATUS
 run_upgrade --overlap
-unset MOCK_FAIL_CREATE
+unset MOCK_FAIL_CREATE MOCK_STATUS
 assert_status "$UPGRADE_STATUS" 1 "a failed create under --overlap exits non-zero"
 assert_contains "$CALLS" "add-access-config vault-old" "and gives the address back to the old instance"
+assert_contains "$CALLS" "attach-disk vault-old --disk bwgc-data" "reattaches the data disk to it"
+assert_contains "$CALLS" "instances start vault-old" "and starts it again"
+
+MOCK_FAIL_CREATE=1
+export MOCK_FAIL_CREATE
+run_upgrade
+unset MOCK_FAIL_CREATE
+assert_contains "$OUTPUT" "Build the replacement by hand" "a failed create after delete-first prints the way to rebuild"
+assert_not_contains "$CALLS" "instances start vault-old" "and does not try to start the deleted instance"
+
+MOCK_LOGIN=someoneelse
+export MOCK_LOGIN
+run_upgrade
+unset MOCK_LOGIN
+assert_status "$UPGRADE_STATUS" 1 "an ssh login that does not own the deployment is refused"
+assert_contains "$OUTPUT" "--ssh-user tester" "and the owner is named"
+assert_not_contains "$CALLS" "backup.sh" "before anything runs"
+
+MOCK_LOGIN=someoneelse
+export MOCK_LOGIN
+run_upgrade --ssh-user tester
+unset MOCK_LOGIN
+assert_contains "$CALLS" "compute ssh tester@vault-old" "--ssh-user connects as the owner"
 
 # --- --keep-old: no deletion at all ---------------------------------------
 run_upgrade --keep-old

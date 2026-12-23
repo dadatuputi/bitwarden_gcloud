@@ -153,7 +153,7 @@ Without these the switches in step 7 still run: the tunnel gets a token that
 connects to nothing, Caddy issues itself an internal certificate
 (`EMAIL=internal`), and the checks stop at the instance's own address. With
 them, the vault is also fetched through Cloudflare on the tunnel path and
-over a real Let's Encrypt certificate on the Caddy path, and `ddclient` is
+over a Let's Encrypt staging certificate on the Caddy path, and `ddclient` is
 seen updating the record with the token.
 
 Nothing here can touch anything but one hostname in one zone:
@@ -177,8 +177,9 @@ Nothing here can touch anything but one hostname in one zone:
 | Variable | `CF_ZONE_ID` | the zone id (Overview page of the zone) |
 | Variable | `CF_TEST_HOSTNAME` | `e2e.example.com` |
 
-Every Let's Encrypt certificate issued counts against the hostname's rate
-limit (50 per registered domain per week); one run issues one.
+The Caddy phase asks the Let's Encrypt staging CA, not production, and checks
+the certificate against the staging roots. Production allows only five
+certificates per exact hostname per week, which a day of runs uses up.
 
 ### 5. First run
 

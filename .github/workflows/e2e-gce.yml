@@ -184,7 +184,7 @@ jobs:
             | jq -r '.commonInstanceMetadata.items[]? | select(.key == "ssh-keys") | .value' > "$RUNNER_TEMP/keys"
           cut -d: -f1 "$RUNNER_TEMP/keys" | sort | uniq -c
           grep -v '^runner:' "$RUNNER_TEMP/keys" > "$RUNNER_TEMP/keep" || true
-          removed=$(( $(grep -c . "$RUNNER_TEMP/keys") - $(grep -c . "$RUNNER_TEMP/keep") ))
+          removed=$(( $(grep -c . "$RUNNER_TEMP/keys" || true) - $(grep -c . "$RUNNER_TEMP/keep" || true) ))
           echo "removing $removed runner key(s)"
           if [ "$removed" -eq 0 ]; then exit 0
           elif [ -s "$RUNNER_TEMP/keep" ]; then gcloud compute project-info add-metadata --metadata-from-file ssh-keys="$RUNNER_TEMP/keep"
