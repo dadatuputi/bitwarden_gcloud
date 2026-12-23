@@ -61,6 +61,22 @@ unset MOCK_SA MOCK_SCOPES
 assert_contains "$CALLS" "--no-service-account --no-scopes" \
 	"an instance with no service account gets none on the replacement"
 
+MOCK_USER_DATA='    OnCalendar=*-*-* 21:30:00'
+export MOCK_USER_DATA
+run_upgrade
+assert_contains "$OUTPUT" "reboot window    21:30" "the reboot window is read from the old cloud-config"
+run_upgrade --reboot-time 04:15
+unset MOCK_USER_DATA
+assert_contains "$OUTPUT" "reboot window    04:15" "unless --reboot-time is given"
+
+MOCK_AC_NAME='' MOCK_NATIP=''
+export MOCK_AC_NAME MOCK_NATIP
+run_upgrade
+unset MOCK_AC_NAME MOCK_NATIP
+assert_contains "$CALLS" "--no-address" "an instance with no external IP gets none on the replacement"
+run_upgrade
+assert_not_contains "$CALLS" "--no-address" "and one with an external IP keeps one"
+
 run_upgrade --reboot-time 06:00:00
 assert_status "$UPGRADE_STATUS" 2 "a reboot time that is not HH:MM is refused"
 assert_not_contains "$CALLS" "instances stop" "before anything is stopped"
@@ -85,6 +101,8 @@ run_upgrade --overlap
 unset MOCK_FAIL_CREATE MOCK_STATUS
 assert_status "$UPGRADE_STATUS" 1 "a failed create under --overlap exits non-zero"
 assert_contains "$CALLS" "add-access-config vault-old" "and gives the address back to the old instance"
+assert_contains "$CALLS" "--access-config-name external-nat --address 35.1.2.3 --network-tier STANDARD" \
+	"on its old network tier"
 assert_contains "$CALLS" "attach-disk vault-old --disk bwgc-data" "reattaches the data disk to it"
 assert_contains "$CALLS" "instances start vault-old" "and starts it again"
 
@@ -94,6 +112,21 @@ run_upgrade
 unset MOCK_FAIL_CREATE
 assert_contains "$OUTPUT" "Build the replacement by hand" "a failed create after delete-first prints the way to rebuild"
 assert_not_contains "$CALLS" "instances start vault-old" "and does not try to start the deleted instance"
+
+MOCK_FAIL_CREATE=1 MOCK_CREATE_LANDED=1 MOCK_STATUS=TERMINATED
+export MOCK_FAIL_CREATE MOCK_CREATE_LANDED MOCK_STATUS
+run_upgrade --overlap
+unset MOCK_FAIL_CREATE MOCK_CREATE_LANDED MOCK_STATUS
+assert_status "$UPGRADE_STATUS" 0 "a create that went through despite its error is carried on with"
+assert_contains "$OUTPUT" "reported an error, but it exists" "and says so"
+assert_not_contains "$CALLS" "instances start vault-old " "the old instance is not started against the same disk"
+
+MOCK_NEW_EXISTS=1
+export MOCK_NEW_EXISTS
+run_upgrade
+unset MOCK_NEW_EXISTS
+assert_status "$UPGRADE_STATUS" 1 "a replacement name that is already taken is refused"
+assert_not_contains "$CALLS" "backup.sh" "before anything runs"
 
 MOCK_LOGIN=someoneelse
 export MOCK_LOGIN
