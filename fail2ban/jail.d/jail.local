@@ -21,5 +21,5 @@ enabled = true
 port = 80,443
 filter = bitwarden-admin
 logpath = /bitwarden/bitwarden.log
-action = iptables-allports[name=bitwarden, chain=FORWARD]
+action = iptables-allports[name=bitwarden-admin, chain=FORWARD]
 #         smtp.py[host=localhost:2500, sendername=Fail2Ban, sender=noreply@mail.com, dest=you@mail.com]
