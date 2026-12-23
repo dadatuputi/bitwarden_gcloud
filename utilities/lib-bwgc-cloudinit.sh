@@ -189,7 +189,7 @@ write_files:
       echo "bwgc: \$MOUNT is not mounted, refusing to start the stack" >&2
       exit 1
     fi
-    if [ ! -f "\$MOUNT/bitwarden_gcloud/docker-compose.yml" ]; then
+    if [ ! -f "\$MOUNT/bitwarden_gcloud/docker-compose.yml" ] || [ ! -f "\$MOUNT/bitwarden_gcloud/.env" ]; then
       echo "bwgc: no deployment at \$MOUNT/bitwarden_gcloud" >&2
       exit 1
     fi
@@ -212,6 +212,8 @@ write_files:
     MOUNT=${_mount}
     mountpoint -q "\$MOUNT" || exit 0
     [ -f "\$MOUNT/bitwarden_gcloud/docker-compose.yml" ] || exit 0
+    # Without .env the bind mount of it would be created as a directory.
+    [ -f "\$MOUNT/bitwarden_gcloud/.env" ] || exit 0
     sh /var/lib/bwgc/make-private.sh || true
     sh /var/lib/bwgc/compose.sh up -d
 
