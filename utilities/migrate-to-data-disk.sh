@@ -259,7 +259,7 @@ fi
 # only a backup that cannot be taken at all stops the run.
 BACKUP_ENC=no
 BACKUP_HAS_ENV=no
-on_vm 'grep -qE "^BACKUP_ENCRYPTION_KEY=." ~/bitwarden_gcloud/.env' >/dev/null 2>&1 && BACKUP_ENC=yes
+on_vm 'docker exec backup sh -c '"'"'[ -n "$BACKUP_ENCRYPTION_KEY" ]'"'"'' >/dev/null 2>&1 && BACKUP_ENC=yes
 on_vm 'grep -qE "^BACKUP_ENV=true" ~/bitwarden_gcloud/.env' >/dev/null 2>&1 && BACKUP_HAS_ENV=yes
 
 echo
@@ -361,6 +361,7 @@ REMOTE_BACKUP=$(on_vm 'ls -t ~/bitwarden_gcloud/bitwarden/backups/bw_backup_* 2>
 if [ -n "$REMOTE_BACKUP" ]; then
 	gcloud compute scp "$INSTANCE:$REMOTE_BACKUP" "$LOCAL_BACKUP_DIR/" --zone "$ZONE"
 	LOCAL_COPY="$LOCAL_BACKUP_DIR/$(basename "$REMOTE_BACKUP")"
+	case $REMOTE_BACKUP in *.aes256) BACKUP_ENC=yes ;; *) BACKUP_ENC=no ;; esac
 	if [ -s "$LOCAL_COPY" ]; then
 		echo "backup downloaded: $LOCAL_COPY ($(du -h "$LOCAL_COPY" | cut -f1))"
 		if [ "$BACKUP_ENC" = yes ]; then
