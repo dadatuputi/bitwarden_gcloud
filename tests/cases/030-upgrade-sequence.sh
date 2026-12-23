@@ -117,12 +117,9 @@ MOCK_FAIL_CREATE=1 MOCK_CREATE_LANDED=1 MOCK_STATUS=TERMINATED
 export MOCK_FAIL_CREATE MOCK_CREATE_LANDED MOCK_STATUS
 run_upgrade --overlap
 unset MOCK_FAIL_CREATE MOCK_CREATE_LANDED MOCK_STATUS
-assert_contains "$OUTPUT" "vault-old-129 exists even though its creation reported an error" \
-	"a create that went through despite its error is reported"
-assert_not_contains "$CALLS" "instances start vault-old " "and the old instance is not started against the same disk"
-assert_not_contains "$CALLS" "attach-disk vault-old " "nor is the disk taken back"
-assert_contains "$OUTPUT" "gcloud compute instances attach-disk vault-old --disk bwgc-data" \
-	"but the commands to go back are printed"
+assert_status "$UPGRADE_STATUS" 0 "a create that went through despite its error is carried on with"
+assert_contains "$OUTPUT" "reported an error, but it exists" "and says so"
+assert_not_contains "$CALLS" "instances start vault-old " "the old instance is not started against the same disk"
 
 MOCK_NEW_EXISTS=1
 export MOCK_NEW_EXISTS

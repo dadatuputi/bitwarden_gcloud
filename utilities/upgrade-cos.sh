@@ -398,7 +398,7 @@ NO_SCOPES=
 [ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SA" ] && NO_SA=1
 [ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SCOPES" ] && NO_SCOPES=1
 NO_ADDRESS=
-[ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_AC_NAME" ] && [ -z "$OLD_NATIP" ] && NO_ADDRESS=1
+[ -s "$INSTANCE_SNAPSHOT" ] && ! grep -q '"accessConfigs"' "$INSTANCE_SNAPSHOT" && NO_ADDRESS=1
 
 if [ "$REBOOT_TIME_SET" -eq 0 ]; then
 	OLD_REBOOT=$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
@@ -516,37 +516,10 @@ $DISK_NAME, and a backup is in $LOCAL_BACKUP_DIR. Build the replacement by hand:
 The files named there are temporary; copy them somewhere safe first.
 EOF
 }
-CREATE_TRIED=
-new_exists() {
-	[ -n "$CREATE_TRIED" ] || return 1
-	gcloud compute instances describe "$NEW_INSTANCE" --zone "$ZONE" >/dev/null 2>&1 || return 1
-	cat <<EOF
-
-$NEW_INSTANCE exists even though its creation reported an error. If it comes up
-and serves the vault, keep it. If not, delete it:
-
-    gcloud compute instances delete $NEW_INSTANCE --zone $ZONE
-EOF
-	if [ "$PHASE" = deleted ]; then
-		echo "and then build it by hand as below."
-		print_rebuild
-		return 0
-	fi
-	cat <<EOF
-
-and then put $INSTANCE back on $DISK_NAME (it was left stopped, since both
-cannot use the disk):
-
-EOF
-	[ -z "${IP_RELEASED:-}" ] || echo "    gcloud compute instances add-access-config $INSTANCE --zone $ZONE --access-config-name '$OLD_AC_NAME' --address $OLD_NATIP${OLD_TIER:+ --network-tier $OLD_TIER}"
-	echo "    gcloud compute instances attach-disk $INSTANCE --disk $DISK_NAME --device-name $DISK_NAME --zone $ZONE"
-	echo "    gcloud compute instances start $INSTANCE --zone $ZONE"
-}
 on_exit() {
 	set +e
 	case "$PHASE" in
 	down)
-		new_exists && return
 		echo ""
 		echo "Stopped before the replacement existed. Bringing $INSTANCE back up."
 		# stop waits for any stop, detach or delete still running on Google's side.
@@ -575,7 +548,7 @@ on_exit() {
 			echo "Could not start $INSTANCE. Start it by hand once $DISK_NAME is attached."
 		fi
 		;;
-	deleted) new_exists || print_rebuild ;;
+	deleted) print_rebuild ;;
 	esac
 }
 RECOVERY_LOG="$LOCAL_BACKUP_DIR/upgrade-recovery.log"
@@ -623,7 +596,6 @@ if [ "$DELETE_FIRST" -eq 1 ]; then
 fi
 
 say "Step 3/7: create the replacement with the disk attached from first boot"
-CREATE_TRIED=1
 if ! gcloud compute instances create "$NEW_INSTANCE" \
 	--zone "$ZONE" \
 	--machine-type "$MACHINE_TYPE" \
@@ -646,8 +618,12 @@ if ! gcloud compute instances create "$NEW_INSTANCE" \
 	${OLD_NETWORK:+--network "$OLD_NETWORK"} \
 	${OLD_SUBNET:+--subnet "$OLD_SUBNET"} \
 	${RESERVED_IP:+--address "$RESERVED_IP"}; then
-	echo "Creating $NEW_INSTANCE failed. Your vault is intact on $DISK_NAME." >&2
-	exit 1
+	if gcloud compute instances describe "$NEW_INSTANCE" --zone "$ZONE" >/dev/null 2>&1; then
+		echo "Creating $NEW_INSTANCE reported an error, but it exists. Carrying on with it." >&2
+	else
+		echo "Creating $NEW_INSTANCE failed. Your vault is intact on $DISK_NAME." >&2
+		exit 1
+	fi
 fi
 PHASE=
 

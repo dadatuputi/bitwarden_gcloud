@@ -115,6 +115,9 @@ case "$1 $2" in
 		FMT=""
 		for a in "$@"; do case "$a" in --format=*) FMT="${a#--format=}" ;; esac; done
 		case "$FMT" in
+		json) if [ -n "${MOCK_AC_NAME-external-nat}" ]; then
+				printf '{"networkInterfaces": [{"accessConfigs": [{"name": "external-nat"}]}]}\n'
+			else printf '{"networkInterfaces": [{}]}\n'; fi ;;
 		*'accessConfigs[0].name'*) printf '%s\n' "${MOCK_AC_NAME-external-nat}" ;;
 		*networkTier*)             printf '%s\n' "${MOCK_TIER-STANDARD}" ;;
 		*'metadata.items[].key'*)  printf 'user-data;enable-oslogin;cos-update-strategy\n' ;;
