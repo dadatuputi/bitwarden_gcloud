@@ -77,7 +77,6 @@ fi
 # convenience the migration set up there -- the alias, the compose helper, the
 # ~/bitwarden_gcloud symlink -- has to be reinstated on the new instance.
 up=$(cat "$ROOT/utilities/upgrade-cos.sh")
-assert_contains "$up" "install-alias.sh"          "reinstalls the compose alias on the new instance"
 assert_contains "$up" 'install_compose_helper "$NEW_INSTANCE"' "reinstalls the compose helper"
 assert_contains "$up" 'ln -sfn $MOUNT/bitwarden_gcloud ~/bitwarden_gcloud' "recreates the ~/bitwarden_gcloud symlink"
 

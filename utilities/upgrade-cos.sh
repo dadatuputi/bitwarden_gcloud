@@ -8,7 +8,8 @@
 #
 # Run from Cloud Shell, or anywhere with gcloud authenticated.
 #
-# The old instance is stopped, never deleted. Rollback is starting it again.
+# By default the old instance is deleted before the replacement is built. With
+# --overlap or --keep-old it is only stopped, and rollback is starting it again.
 
 set -eu
 
@@ -28,6 +29,7 @@ RESERVE_IP=1
 KEEP_OLD=0
 DELETE_FIRST=1
 BOOT_SIZE_SET=0
+SSH_USER=
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$SCRIPT_DIR/lib-bwgc-cloudinit.sh"
@@ -61,6 +63,8 @@ Usage: $0 --instance NAME --zone ZONE [options]
                        the old instance. The replacement then comes up on a
                        different address and DNS pointing at the old one goes
                        stale.
+  --ssh-user USER      the login that owns the deployment, if gcloud's default
+                       ssh user (your local username) is a different one
   --yes                do not prompt
 
 Free tier: 30 GB of pd-standard, and the boot disk holds nothing unique -- the
@@ -91,6 +95,7 @@ while [ $# -gt 0 ]; do
 	--delete-first) DELETE_FIRST=1; shift ;;
 	--overlap) DELETE_FIRST=0; shift ;;
 	--no-reserve-ip) RESERVE_IP=0; shift ;;
+	--ssh-user) SSH_USER="$2"; shift 2 ;;
 	--yes) ASSUME_YES=1; shift ;;
 	-h|--help) usage; exit 0 ;;
 	*) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -114,32 +119,9 @@ command -v gcloud >/dev/null 2>&1 || { echo "gcloud not found. Run this from Clo
 COMPOSE_HELPER='~/.bwgc-compose.sh'
 COMPOSE_SRC=". $COMPOSE_HELPER;"
 
-# Heredoc body is quoted, so nothing in it is expanded locally.
-compose_helper_body() {
-	cat <<'BWGCEOF'
-# Sourced, not executed: /home is noexec. Defines compose and docker-compose.
-compose() {
-  if docker compose version >/dev/null 2>&1; then
-    docker compose "$@"
-  else
-    docker run --rm \
-      -v /var/run/docker.sock:/var/run/docker.sock \
-      -v "$(pwd -P):$(pwd -P)" -w="$(pwd -P)" \
-      -e COMPOSE_DOCKER_CLI_BUILD=1 \
-      -e DOCKER_BUILDKIT=1 \
-      --entrypoint docker docker:cli compose "$@"
-  fi
-}
-docker-compose() { compose "$@"; }
-BWGCEOF
-}
-install_compose_helper() {
-	compose_helper_body | gcloud compute ssh "$1" --zone "$ZONE" \
-		--command "cat > $COMPOSE_HELPER" >/dev/null
-}
 
 say() { printf '\n=== %s\n' "$1"; }
-on_vm() { gcloud compute ssh "$1" --zone "$ZONE" --command "$2"; }
+on_vm() { gcloud compute ssh "${SSH_USER:+$SSH_USER@}$1" --zone "$ZONE" --command "$2"; }
 confirm() {
 	[ "$ASSUME_YES" -eq 1 ] && return 0
 	printf '%s [y/N] ' "$1"
@@ -267,6 +249,32 @@ EOF
 	fi
 fi
 
+DEPLOY_OWNER=$(on_vm "$INSTANCE" "stat -c %U $MOUNT/bitwarden_gcloud" 2>/dev/null | tr -d '\r')
+case "$DEPLOY_OWNER" in ''|UNKNOWN|*[!a-z0-9_.-]*) DEPLOY_OWNER= ;; esac
+LOGIN=$(on_vm "$INSTANCE" whoami 2>/dev/null | tr -d '\r')
+if [ -n "$DEPLOY_OWNER" ] && [ -n "$LOGIN" ] && [ "$LOGIN" != "$DEPLOY_OWNER" ]; then
+	cat >&2 <<EOF
+
+STOPPING: the deployment belongs to $DEPLOY_OWNER, but gcloud logs in as $LOGIN,
+which cannot read it. Run again as the owner:
+
+    $0 --instance $INSTANCE --zone $ZONE --ssh-user $DEPLOY_OWNER
+
+Nothing has been changed.
+EOF
+	exit 1
+fi
+
+if [ "$DELETE_FIRST" -eq 0 ] && [ -n "$IMAGE_MIN" ]; then
+	_boot=$(printf '%s' "$BOOT_SIZE" | sed 's/[^0-9]//g')
+	if [ $(( ${_boot:-$IMAGE_MIN} * 2 + DATA_DISK_GB )) -gt 30 ]; then
+		echo "" >&2
+		echo "NOTE: two ${_boot:-$IMAGE_MIN} GB boot disks and a ${DATA_DISK_GB} GB data disk exceed the 30 GB" >&2
+		echo "free tier while both instances exist, and for good with --keep-old." >&2
+		confirm "Continue and pay for the overage?"
+	fi
+fi
+
 say "Plan"
 cat <<EOF
   from        $INSTANCE   (COS milestone $CURRENT)
@@ -333,8 +341,6 @@ on_vm "$INSTANCE" "set -e; cd $MOUNT/bitwarden_gcloud; \
     && echo 'BACKUP_VERIFIED' ;; \
   esac"
 
-DEPLOY_OWNER=$(on_vm "$INSTANCE" "stat -c %U $MOUNT/bitwarden_gcloud" 2>/dev/null | tr -d '\r')
-case "$DEPLOY_OWNER" in ''|UNKNOWN|*[!a-z0-9_.-]*) DEPLOY_OWNER= ;; esac
 
 # Keep a copy in this shell session. Not every deployment has rclone
 # configured, and this is usually run by hand, so a local copy is the one
@@ -343,7 +349,7 @@ LOCAL_BACKUP_DIR="${PWD}/bwgc-backups"
 mkdir -p "$LOCAL_BACKUP_DIR"
 REMOTE_BACKUP=$(on_vm "$INSTANCE" "ls -t $MOUNT/bitwarden_gcloud/bitwarden/backups/bw_backup_* 2>/dev/null | head -1" | tr -d '\r')
 if [ -n "$REMOTE_BACKUP" ]; then
-	gcloud compute scp "$INSTANCE:$REMOTE_BACKUP" "$LOCAL_BACKUP_DIR/" --zone "$ZONE"
+	gcloud compute scp "${SSH_USER:+$SSH_USER@}$INSTANCE:$REMOTE_BACKUP" "$LOCAL_BACKUP_DIR/" --zone "$ZONE"
 	echo "backup pulled to $LOCAL_BACKUP_DIR/$(basename "$REMOTE_BACKUP")"
 	echo "KEEP THIS until the new instance is confirmed working from a real client."
 	if [ "$BACKUP_ENC" = yes ]; then
@@ -460,6 +466,62 @@ if [ -n "$OLD_NATIP" ]; then
 	fi
 fi
 
+if [ "$DELETE_FIRST" -eq 1 ]; then
+	cat <<EOF
+
+  $INSTANCE and its boot disk are deleted once the data disk is detached.
+
+  From then until the new instance is serving there is no running vault. Your
+  data is not at risk: it is on $DISK_NAME, and a verified backup is in
+  $LOCAL_BACKUP_DIR. What is at risk is uptime, if instance creation fails
+  (zone capacity for e2-micro is the realistic cause). There is deliberately no
+  path back to the old milestone.
+EOF
+	confirm "Stop $INSTANCE and delete it before the replacement exists?"
+fi
+
+CC=$(mktemp)
+emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME" > "$CC"
+
+PHASE=
+on_exit() {
+	case "$PHASE" in
+	down)
+		echo "" >&2
+		echo "Stopped before the replacement existed. Bringing $INSTANCE back up." >&2
+		if [ -n "${IP_RELEASED:-}" ]; then
+			gcloud compute instances add-access-config "$INSTANCE" --zone "$ZONE" \
+				--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP" || true
+		fi
+		gcloud compute instances attach-disk "$INSTANCE" --disk "$DISK_NAME" \
+			--device-name "$DISK_NAME" --zone "$ZONE" >/dev/null 2>&1 || true
+		if gcloud compute instances start "$INSTANCE" --zone "$ZONE"; then
+			echo "$INSTANCE is running again with $DISK_NAME, on its old milestone. Fix the cause and re-run." >&2
+		else
+			echo "Could not start $INSTANCE. Attach $DISK_NAME (device name $DISK_NAME) and start it by hand." >&2
+		fi
+		;;
+	deleted)
+		cat >&2 <<EOF
+
+$INSTANCE is deleted and $NEW_INSTANCE was not built. Your vault is intact on
+$DISK_NAME, and a backup is in $LOCAL_BACKUP_DIR. Build the replacement by hand:
+
+    gcloud compute instances create $NEW_INSTANCE --zone $ZONE \\
+      --machine-type $MACHINE_TYPE --image-family $IMAGE_FAMILY --image-project cos-cloud \\
+      --boot-disk-size $BOOT_SIZE --boot-disk-type pd-standard \\
+      --disk name=$DISK_NAME,device-name=$DISK_NAME,mode=rw,boot=no \\
+      --metadata-from-file user-data=$CC --metadata cos-update-strategy=update_enabled \\
+      ${OLD_TAGS:+--tags $OLD_TAGS }${RESERVED_IP:+--address $RESERVED_IP}
+
+The cloud-config at $CC is temporary; copy it somewhere safe first.
+EOF
+		;;
+	esac
+}
+trap on_exit EXIT
+trap 'exit 130' INT HUP TERM
+
 say "Step 2/7: stop the stack and release the data disk"
 # cd out of the mount before unmounting it: a shell cannot unmount the
 # filesystem it is standing in. Docker also keeps the directory referenced
@@ -480,6 +542,7 @@ if ! on_vm "$INSTANCE" "$COMPOSE_SRC set -e; sudo systemctl stop bwgc-supervise.
 	echo "The data disk could not be released. The vault was restarted on $INSTANCE; nothing else has changed." >&2
 	exit 1
 fi
+PHASE=down
 gcloud compute instances stop "$INSTANCE" --zone "$ZONE"
 gcloud compute instances detach-disk "$INSTANCE" --disk "$DISK_NAME" --zone "$ZONE"
 echo "data disk detached and safe"
@@ -493,25 +556,12 @@ fi
 
 if [ "$DELETE_FIRST" -eq 1 ]; then
 	say "Destroying the old instance before building the replacement"
-	cat <<EOF
-  --delete-first: $INSTANCE and its boot disk are about to be deleted.
-
-  From that moment until the new instance is serving there is no running vault.
-  Your data is not at risk -- it is on $DISK_NAME, which is already detached,
-  and a verified backup is in $LOCAL_BACKUP_DIR. What is at risk is uptime, if
-  instance creation fails (zone capacity for e2-micro is the realistic cause).
-
-  Recovery in that case is to re-run this script, or create any instance and
-  attach $DISK_NAME. There is deliberately no path back to the old milestone.
-EOF
-	confirm "Delete $INSTANCE now, before the replacement exists?"
+	PHASE=deleted
 	gcloud compute instances delete "$INSTANCE" --zone "$ZONE" --quiet
 	echo "old instance and boot disk deleted. Nothing to fall back to by design."
 fi
 
 say "Step 3/7: create the replacement with the disk attached from first boot"
-CC=$(mktemp)
-emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME" > "$CC"
 if ! gcloud compute instances create "$NEW_INSTANCE" \
 	--zone "$ZONE" \
 	--machine-type "$MACHINE_TYPE" \
@@ -533,14 +583,10 @@ if ! gcloud compute instances create "$NEW_INSTANCE" \
 	${OLD_NETWORK:+--network "$OLD_NETWORK"} \
 	${OLD_SUBNET:+--subnet "$OLD_SUBNET"} \
 	${RESERVED_IP:+--address "$RESERVED_IP"}; then
-	if [ -n "${IP_RELEASED:-}" ]; then
-		gcloud compute instances add-access-config "$INSTANCE" --zone "$ZONE" \
-			--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP" || \
-			echo "Could not give $OLD_NATIP back to $INSTANCE. Before starting it: gcloud compute instances add-access-config $INSTANCE --zone $ZONE --address $OLD_NATIP" >&2
-	fi
 	echo "Creating $NEW_INSTANCE failed. Your vault is intact on $DISK_NAME." >&2
 	exit 1
 fi
+PHASE=
 
 say "Step 4/7: waiting for the new instance"
 # Tunable so the test harness does not wait five minutes for a mocked host.
@@ -625,8 +671,6 @@ on_vm "$NEW_INSTANCE" "set -e; \
   echo '--- docker ---'; docker --version; \
   echo '--- boot disk split ---'; lsblk -o NAME,SIZE,TYPE | head -4; \
   echo '--- data disk ---'; df -h $MOUNT; \
-  echo '--- reinstating the shell setup ---'; \
-  cd $MOUNT/bitwarden_gcloud && ./utilities/install-alias.sh; \
   ln -sfn $MOUNT/bitwarden_gcloud ~/bitwarden_gcloud; \
   ls -ld ~/bitwarden_gcloud"
   # bwgc.service owns starting the stack. This script must not also run compose:

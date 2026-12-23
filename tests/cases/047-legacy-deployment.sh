@@ -40,7 +40,7 @@ alias docker-compose='docker run --rm \
     docker/compose'
 alias la='ls -a'
 EOF
-body=$(sed -n '/^strip_old_alias_body() {/,/^}/p' "$mig_script")
+body=$(sed -n '/^strip_old_alias_body() {/,/^}/p' "$ROOT/utilities/lib-bwgc-cloudinit.sh")
 out=$(eval "$body"; strip_old_alias_body | HOME="$home" sh -s)
 after=$(cat "$home/.bash_alias")
 assert_not_contains "$after" "docker-compose" "removes the multi-line docker/compose alias"
@@ -53,7 +53,7 @@ out=$(eval "$body"; strip_old_alias_body | HOME="$home" sh -s)
 assert_eq "$out" "" "does nothing on a second run"
 
 # The migration runs it every time it installs the shim.
-inst=$(sed -n '/^install_compose_helper() {/,/^}/p' "$mig_script")
+inst=$(sed -n '/^install_compose_helper() {/,/^}/p' "$ROOT/utilities/lib-bwgc-cloudinit.sh")
 assert_contains "$inst" "strip_old_alias_body |" "installing the shim also removes the old alias"
 
 # Found on the real run: the download line claimed encryption for a plaintext

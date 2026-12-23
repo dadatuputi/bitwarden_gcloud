@@ -23,13 +23,12 @@ assert_contains "$ia" 'grep -q '"'"'bwgc-compose.sh'"'"' "$BASHRC"' "does not ap
 # the docker-compose function back out.
 extract() { sed -n '/^compose() {/,/^docker-compose()/p' "$1"; }
 a=$(extract "$ROOT/utilities/install-alias.sh")
-b=$(extract "$ROOT/utilities/migrate-to-data-disk.sh")
-c=$(extract "$ROOT/utilities/upgrade-cos.sh")
+b=$(extract "$ROOT/utilities/lib-bwgc-cloudinit.sh")
 [ -n "$a" ] && pass "install-alias.sh carries a shim body" || fail "install-alias.sh carries a shim body"
-if [ "$a" = "$b" ]; then pass "migrate writes the same shim body"; else fail "migrate writes the same shim body"; fi
-if [ "$a" = "$c" ]; then pass "upgrade writes the same shim body"; else fail "upgrade writes the same shim body"; fi
+if [ "$a" = "$b" ]; then pass "the maintenance scripts write the same shim body"; else fail "the maintenance scripts write the same shim body"; fi
 
-# The shim has to survive an instance being replaced, which is what upgrade-cos.sh
-# running install-alias.sh on the new host is for.
-assert_contains "$(cat "$ROOT/utilities/upgrade-cos.sh")" "install-alias.sh" \
-	"the upgrade reinstalls the shim on the replacement"
+# The shim has to survive an instance being replaced, installed by this script
+# rather than by the deployment's own, possibly older, install-alias.sh.
+up=$(cat "$ROOT/utilities/upgrade-cos.sh")
+assert_contains "$up" 'install_compose_helper "$NEW_INSTANCE"' "the upgrade reinstalls the shim on the replacement"
+assert_not_contains "$up" "./utilities/install-alias.sh" "without running the deployment's own copy"

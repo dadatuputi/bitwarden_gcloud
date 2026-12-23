@@ -77,6 +77,57 @@ check_reboot_time() {
 	exit 2
 }
 
+# Deployments installed before the shim existed carry an alias in ~/.bash_alias
+# pointing at the unpinned docker/compose image, whose latest tag is Compose
+# 1.26.2. It cannot parse the current docker-compose.yml, and in an interactive
+# shell it shadows the function above, so an operator following the docs gets
+# the old compose without knowing it. Same removal as install-alias.sh.
+strip_old_alias_body() {
+	cat <<'BWGCEOF'
+f=~/.bash_alias
+if [ -f "$f" ] && grep -q "alias docker-compose=" "$f"; then
+  awk '
+    /^#?[[:space:]]*alias docker-compose=/ { skip=1 }
+    skip { if ($0 !~ /\\$/) { skip=0 }; next }
+    { print }
+  ' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  echo "Removed the old docker-compose alias from $f."
+fi
+BWGCEOF
+}
+# Heredoc body is quoted, so nothing in it is expanded locally.
+compose_helper_body() {
+	cat <<'BWGCEOF'
+# Sourced, not executed: /home is noexec. Defines compose and docker-compose.
+compose() {
+  if docker compose version >/dev/null 2>&1; then
+    docker compose "$@"
+  else
+    docker run --rm \
+      -v /var/run/docker.sock:/var/run/docker.sock \
+      -v "$(pwd -P):$(pwd -P)" -w="$(pwd -P)" \
+      -e COMPOSE_DOCKER_CLI_BUILD=1 \
+      -e DOCKER_BUILDKIT=1 \
+      --entrypoint docker docker:cli compose "$@"
+  fi
+}
+docker-compose() { compose "$@"; }
+BWGCEOF
+}
+install_compose_helper() {
+	_host="${SSH_USER:+$SSH_USER@}${1:-$INSTANCE}"
+	compose_helper_body | gcloud compute ssh "$_host" --zone "$ZONE" \
+		--command "cat > $COMPOSE_HELPER" >/dev/null
+	strip_old_alias_body | gcloud compute ssh "$_host" --zone "$ZONE" \
+		--command 'sh -s'
+	# Hook it into ~/.bashrc as well. Writing the file alone covers
+	# ssh --command, which sources it explicitly, but leaves an interactive
+	# shell reporting "docker-compose: command not found" with the file sitting
+	# there. Idempotent.
+	gcloud compute ssh "$_host" --zone "$ZONE" --command \
+		'grep -q bwgc-compose.sh ~/.bashrc 2>/dev/null || printf "%s\n" "if [ -f ~/.bwgc-compose.sh ]; then" ". ~/.bwgc-compose.sh" "fi" >> ~/.bashrc' >/dev/null 2>&1 || true
+}
+
 emit_cloud_config() {
 	_disk="$1"
 	_mount="$2"

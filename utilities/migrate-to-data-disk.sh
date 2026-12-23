@@ -88,55 +88,6 @@ command -v gcloud >/dev/null 2>&1 || { echo "gcloud not found. Run this from Clo
 COMPOSE_HELPER='~/.bwgc-compose.sh'
 COMPOSE_SRC=". $COMPOSE_HELPER;"
 
-# Heredoc body is quoted, so nothing in it is expanded locally.
-compose_helper_body() {
-	cat <<'BWGCEOF'
-# Sourced, not executed: /home is noexec. Defines compose and docker-compose.
-compose() {
-  if docker compose version >/dev/null 2>&1; then
-    docker compose "$@"
-  else
-    docker run --rm \
-      -v /var/run/docker.sock:/var/run/docker.sock \
-      -v "$(pwd -P):$(pwd -P)" -w="$(pwd -P)" \
-      -e COMPOSE_DOCKER_CLI_BUILD=1 \
-      -e DOCKER_BUILDKIT=1 \
-      --entrypoint docker docker:cli compose "$@"
-  fi
-}
-docker-compose() { compose "$@"; }
-BWGCEOF
-}
-# Deployments installed before the shim existed carry an alias in ~/.bash_alias
-# pointing at the unpinned docker/compose image, whose latest tag is Compose
-# 1.26.2. It cannot parse the current docker-compose.yml, and in an interactive
-# shell it shadows the function above, so an operator following the docs gets
-# the old compose without knowing it. Same removal as install-alias.sh.
-strip_old_alias_body() {
-	cat <<'BWGCEOF'
-f=~/.bash_alias
-if [ -f "$f" ] && grep -q "alias docker-compose=" "$f"; then
-  awk '
-    /^#?[[:space:]]*alias docker-compose=/ { skip=1 }
-    skip { if ($0 !~ /\\$/) { skip=0 }; next }
-    { print }
-  ' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
-  echo "Removed the old docker-compose alias from $f."
-fi
-BWGCEOF
-}
-install_compose_helper() {
-	compose_helper_body | gcloud compute ssh "$INSTANCE" --zone "$ZONE" \
-		--command "cat > $COMPOSE_HELPER" >/dev/null
-	strip_old_alias_body | gcloud compute ssh "$INSTANCE" --zone "$ZONE" \
-		--command 'sh -s'
-	# Hook it into ~/.bashrc as well. Writing the file alone covers
-	# ssh --command, which sources it explicitly, but leaves an interactive
-	# shell reporting "docker-compose: command not found" with the file sitting
-	# there. Idempotent.
-	gcloud compute ssh "$INSTANCE" --zone "$ZONE" --command \
-		'grep -q bwgc-compose.sh ~/.bashrc 2>/dev/null || printf "%s\n" "if [ -f ~/.bwgc-compose.sh ]; then" ". ~/.bwgc-compose.sh" "fi" >> ~/.bashrc' >/dev/null 2>&1 || true
-}
 
 say() { printf '\n=== %s\n' "$1"; }
 on_vm() { gcloud compute ssh "$INSTANCE" --zone "$ZONE" --command "$1"; }
@@ -194,13 +145,15 @@ EOF
 		echo "Could not restart the vault. On the instance: cd ~/bitwarden_gcloud && docker-compose up -d" >&2
 }
 trap roll_back EXIT
+trap 'exit 130' INT HUP TERM
 
 
 # Two different states look alike here. The copy is on the disk either way; what
 # separates a finished migration from one that stopped partway is whether the
 # user-data metadata was ever written, because that is what remounts the disk on
 # the next boot. Without it the disk is mounted only until something reboots.
-ALREADY=$(on_vm "if mountpoint -q $MOUNT && [ -d $MOUNT/bitwarden_gcloud ]; then echo yes; fi" | tr -d '\r')
+ALREADY=$(on_vm "if mountpoint -q $MOUNT && [ -d $MOUNT/bitwarden_gcloud ]; then if [ -e $MOUNT/.bwgc-copying ]; then echo partial; else echo yes; fi; fi" | tr -d '\r')
+[ "$ALREADY" = partial ] && echo "A previous copy to $MOUNT did not finish. It is copied again from ~/bitwarden_gcloud."
 # Match the disk this run is about, not merely "some bwgc metadata exists".
 # After a recovery the instance still carries metadata naming the disk that was
 # lost, and treating that as a finished migration reported "The migration is
@@ -518,7 +471,14 @@ on_vm "set -e; DEV=/dev/disk/by-id/google-$DISK_NAME; \
   else echo 'already formatted, not touching it'; fi; \
   sudo mkdir -p $MOUNT; \
   mountpoint -q $MOUNT || sudo mount -t ext4 -o discard,defaults \$DEV $MOUNT; \
-  sudo chown \$(id -u):\$(id -g) $MOUNT"
+  if [ -d $MOUNT/bitwarden_gcloud ] && [ ! -e $MOUNT/.bwgc-copying ]; then \
+    cd /; sudo umount $MOUNT; \
+    echo '$DISK_NAME already holds a deployment, which may be newer than ~/bitwarden_gcloud. Not copying over it.' >&2; \
+    echo 'Compare the two, keep the newer, and move the other aside before re-running.' >&2; \
+    exit 3; \
+  fi; \
+  sudo chown \$(id -u):\$(id -g) $MOUNT; \
+  sudo touch $MOUNT/.bwgc-copying"
 # The vault is stopped for the copy, so a failure here leaves it down. Bring it
 # back up at the old location and abort rather than exiting with the service
 # offline.
@@ -567,6 +527,7 @@ on_vm "set -e; \
     printf '\n# Set by migrate-to-data-disk.sh. The stack is started by bwgc.service\n# once the data disk is mounted, not by the Docker daemon at boot.\nBWGC_RESTART_POLICY=no\n' | sudo tee -a $MOUNT/bitwarden_gcloud/.env >/dev/null; \
   fi; \
   sudo grep '^BWGC_RESTART_POLICY=' $MOUNT/bitwarden_gcloud/.env; \
+  sudo rm -f $MOUNT/.bwgc-copying; \
   sync"
 
 fi

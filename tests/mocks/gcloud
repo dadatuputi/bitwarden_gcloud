@@ -56,6 +56,7 @@ case "$1 $2" in
 		_s=$((_s + 1)); printf '%s' "$_s" > /tmp/bwgc-stackpolls
 		if [ "$_s" -le "${MOCK_STACK_DELAY:-0}" ]; then printf 'activating\n'; else printf 'active\n'; fi
 		;;
+	whoami)              printf '%s\n' "${MOCK_LOGIN-tester}" ;;
 	*"stat -c %U "*)     printf '%s\n' "${MOCK_DEPLOY_OWNER-tester}" ;;
 	*"os-release"*)      printf '%s\n' "$MOCK_CURRENT_MILESTONE" ;;
 	*"pwd"*)             printf '/home/tester/bitwarden_gcloud\n' ;;

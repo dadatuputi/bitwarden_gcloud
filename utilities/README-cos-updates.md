@@ -109,6 +109,7 @@ reliably this timer runs. Use `upgrade-cos.sh` for that, and see the wiki page
 
 ## Removal
 
-Remove the `user-data` metadata key, or edit the cloud-config to drop the
-`write_files` and `runcmd` entries, then reboot. The host simply stops
-rebooting itself. No container or vault data is affected.
+The same cloud-config mounts the data disk and starts the stack, so removing
+the `user-data` key takes the vault offline at the next boot. To drop only the
+timer, delete the `cos-update-reboot` entries from `write_files` and `runcmd`,
+apply the edited cloud-config, and reboot.
