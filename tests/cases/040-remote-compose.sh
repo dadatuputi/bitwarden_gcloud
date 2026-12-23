@@ -147,3 +147,10 @@ for script in "$ROOT/utilities/migrate-to-data-disk.sh" "$ROOT/utilities/upgrade
 		fail "$rel: no unprivileged removal or copy of deployment paths" "$unpriv"
 	fi
 done
+
+# A symlinked path would give ${PWD} in docker-compose.yml a different value
+# than bwgc.service uses, recreating every container.
+for f in lib-bwgc-cloudinit.sh install-alias.sh; do
+	assert_contains "$(cat "$ROOT/utilities/$f")" '(cd "$(pwd -P)" && docker compose' \
+		"$f runs native compose from the physical path"
+done
