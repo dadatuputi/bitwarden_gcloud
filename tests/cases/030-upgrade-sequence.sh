@@ -48,7 +48,7 @@ assert_contains "$CALLS" "id -u tester" "the owner's uid is looked up on the rep
 assert_before "$CALLS" "-uid \$OU -exec chown -h \$NU" "install-alias.sh" \
 	"the owner's files are re-owned before the shell setup needs them"
 
-assert_contains "$CALLS" "systemctl stop bwgc-supervise.timer bwgc.service" \
+assert_contains "$CALLS" "systemctl stop bwgc-supervise.timer bwgc-supervise.service bwgc.service" \
 	"the supervisor is stopped so it cannot restart the stack before the unmount"
 assert_contains "$CALLS" ",enable-oslogin=" "other instance metadata is carried over"
 assert_contains "$CALLS" "--network-tier STANDARD" "the network tier is carried over"
@@ -79,6 +79,12 @@ assert_before "$CALLS" "instances create vault-old-129" "instances delete vault-
 	"--overlap creates the replacement before deleting the old instance"
 assert_before "$CALLS" "delete-access-config vault-old" "instances create vault-old-129" \
 	"--overlap frees the reserved address from the stopped instance first"
+MOCK_FAIL_CREATE=1
+export MOCK_FAIL_CREATE
+run_upgrade --overlap
+unset MOCK_FAIL_CREATE
+assert_status "$UPGRADE_STATUS" 1 "a failed create under --overlap exits non-zero"
+assert_contains "$CALLS" "add-access-config vault-old" "and gives the address back to the old instance"
 
 # --- --keep-old: no deletion at all ---------------------------------------
 run_upgrade --keep-old

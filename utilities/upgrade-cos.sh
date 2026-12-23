@@ -383,7 +383,9 @@ OLD_TIER=$(_field "networkInterfaces[0].accessConfigs[0].networkTier")
 OLD_AC_NAME=$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
 	--format="value(networkInterfaces[0].accessConfigs[0].name)" 2>/dev/null || true)
 NO_SA=
+NO_SCOPES=
 [ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SA" ] && NO_SA=1
+[ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SCOPES" ] && NO_SCOPES=1
 
 # Instance metadata other than what the cloud-config sets, such as
 # enable-oslogin, block-project-ssh-keys and ssh-keys.
@@ -391,8 +393,12 @@ META_DIR=$(mktemp -d)
 META_EXTRA=
 for key in $(_field "metadata.items[].key" | tr ',' ' '); do
 	case "$key" in user-data|cos-update-strategy) continue ;; *[!A-Za-z0-9_-]*) continue ;; esac
-	printf '%s' "$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
-		--format="value(metadata.items.$key)" 2>/dev/null)" > "$META_DIR/$key"
+	if ! val=$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
+		--format="value(metadata.items.$key)"); then
+		echo "could not read the $key metadata from $INSTANCE. Nothing has been changed." >&2
+		exit 1
+	fi
+	printf '%s' "$val" > "$META_DIR/$key"
 	META_EXTRA="$META_EXTRA,$key=$META_DIR/$key"
 done
 
@@ -459,7 +465,7 @@ say "Step 2/7: stop the stack and release the data disk"
 # filesystem it is standing in. Docker also keeps the directory referenced
 # briefly after containers are removed, so retry rather than failing on the
 # first attempt, and say what is holding it if it never releases.
-on_vm "$INSTANCE" "$COMPOSE_SRC set -e; sudo systemctl stop bwgc-supervise.timer bwgc.service 2>/dev/null || true; \
+if ! on_vm "$INSTANCE" "$COMPOSE_SRC set -e; sudo systemctl stop bwgc-supervise.timer bwgc-supervise.service bwgc.service 2>/dev/null || true; \
   cd $MOUNT/bitwarden_gcloud && compose down; cd /; \
   for i in 1 2 3 4 5 6; do \
     if sudo umount $MOUNT 2>/dev/null; then echo UNMOUNTED; exit 0; fi; \
@@ -468,7 +474,12 @@ on_vm "$INSTANCE" "$COMPOSE_SRC set -e; sudo systemctl stop bwgc-supervise.timer
   echo 'could not unmount $MOUNT after 30 seconds' >&2; \
   sudo lsof +f -- $MOUNT 2>/dev/null | head -10 >&2 || true; \
   ls -l /proc/*/cwd 2>/dev/null | grep $MOUNT >&2 || true; \
-  exit 1"
+  exit 1"; then
+	on_vm "$INSTANCE" 'sudo systemctl start bwgc.service bwgc-supervise.timer' || \
+		echo "Could not restart the vault on $INSTANCE. On the instance: sudo systemctl start bwgc.service bwgc-supervise.timer" >&2
+	echo "The data disk could not be released. The vault was restarted on $INSTANCE; nothing else has changed." >&2
+	exit 1
+fi
 gcloud compute instances stop "$INSTANCE" --zone "$ZONE"
 gcloud compute instances detach-disk "$INSTANCE" --disk "$DISK_NAME" --zone "$ZONE"
 echo "data disk detached and safe"
@@ -477,6 +488,7 @@ if [ "$DELETE_FIRST" -eq 0 ] && [ -n "${RESERVED_IP:-}" ] && [ -n "$OLD_AC_NAME"
 	gcloud compute instances delete-access-config "$INSTANCE" --zone "$ZONE" \
 		--access-config-name "$OLD_AC_NAME"
 	echo "released $OLD_NATIP from $INSTANCE for the replacement"
+	IP_RELEASED=1
 fi
 
 if [ "$DELETE_FIRST" -eq 1 ]; then
@@ -500,7 +512,7 @@ fi
 say "Step 3/7: create the replacement with the disk attached from first boot"
 CC=$(mktemp)
 emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME" > "$CC"
-gcloud compute instances create "$NEW_INSTANCE" \
+if ! gcloud compute instances create "$NEW_INSTANCE" \
 	--zone "$ZONE" \
 	--machine-type "$MACHINE_TYPE" \
 	--image-family "$IMAGE_FAMILY" \
@@ -513,13 +525,22 @@ gcloud compute instances create "$NEW_INSTANCE" \
 	--metadata cos-update-strategy=update_enabled \
 	${OLD_TAGS:+--tags "$OLD_TAGS"} \
 	${OLD_TIER:+--network-tier "$OLD_TIER"} \
-	${NO_SA:+--no-service-account --no-scopes} \
+	${NO_SA:+--no-service-account} \
+	${NO_SCOPES:+--no-scopes} \
 	${OLD_SCOPES:+--scopes "$OLD_SCOPES"} \
 	${OLD_SA:+--service-account "$OLD_SA"} \
 	${OLD_LABELS:+--labels "$OLD_LABELS"} \
 	${OLD_NETWORK:+--network "$OLD_NETWORK"} \
 	${OLD_SUBNET:+--subnet "$OLD_SUBNET"} \
-	${RESERVED_IP:+--address "$RESERVED_IP"}
+	${RESERVED_IP:+--address "$RESERVED_IP"}; then
+	if [ -n "${IP_RELEASED:-}" ]; then
+		gcloud compute instances add-access-config "$INSTANCE" --zone "$ZONE" \
+			--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP" || \
+			echo "Could not give $OLD_NATIP back to $INSTANCE. Before starting it: gcloud compute instances add-access-config $INSTANCE --zone $ZONE --address $OLD_NATIP" >&2
+	fi
+	echo "Creating $NEW_INSTANCE failed. Your vault is intact on $DISK_NAME." >&2
+	exit 1
+fi
 
 say "Step 4/7: waiting for the new instance"
 # Tunable so the test harness does not wait five minutes for a mocked host.

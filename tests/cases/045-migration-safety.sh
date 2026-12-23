@@ -33,8 +33,11 @@ assert_contains "$mig" 'if [ "$RESUME" -eq 0 ]; then' "the copy steps are skippe
 # A failed copy must not leave a mounted partial copy that a re-run resumes from.
 assert_contains "$mig" "sudo rm -rf \$MOUNT/bitwarden_gcloud; sudo umount \$MOUNT" \
 	"a failed copy removes the partial copy and unmounts the disk"
-# Declining a prompt after the copy must not leave the vault stopped.
-assert_contains "$mig" "trap restart_on_disk EXIT" "an exit before the reboot restarts the vault"
+# Declining a prompt after the copy must not leave the vault stopped, nor
+# running from a disk that is not remounted at boot.
+assert_contains "$mig" "trap roll_back EXIT" "an exit before the reboot puts the vault back where it was"
+assert_contains "$mig" "remove-metadata \"\$INSTANCE\" --zone \"\$ZONE\" --keys user-data" \
+	"and undoes the metadata it wrote"
 
 # The old instructions built a 30 GB boot disk, so the free-tier arithmetic has
 # to use the disk the instance actually has.
