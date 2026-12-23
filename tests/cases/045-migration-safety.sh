@@ -289,3 +289,6 @@ else
 fi
 assert_contains "$mig" 'metadata does not name $DISK_NAME' "says which disk the metadata is missing"
 assert_contains "$mig" 'records $DISK_NAME' "names the disk when it declares the migration complete"
+
+assert_contains "$mig" 'TARGET_GB=$(( PAYLOAD_GB + HEADROOM_GB ))' "--force sizes the disk to hold the vault"
+assert_contains "$mig" "cos-update-strategy=update_enabled, or COS 117+" "--print-cloud-config names the metadata it needs beside it"

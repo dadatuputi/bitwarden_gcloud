@@ -71,6 +71,7 @@ check_reboot_time "$REBOOT_TIME"
 
 if [ "$PRINT_ONLY" -eq 1 ]; then
 	emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME"
+	echo "Apply it together with --metadata cos-update-strategy=update_enabled, or COS 117+ never stages updates for the reboot timer." >&2
 	exit 0
 fi
 
@@ -446,11 +447,11 @@ STOPPING: vault is ${PAYLOAD_GB} GB, and no data disk both holds it and stays fr
 The largest that fits alongside a ${BOOT_GB} GB boot disk is ${MAX_DATA_GB} GB,
 which leaves less than the ${HEADROOM_GB} GB of headroom this script requires.
 
-Re-run with --force --disk-size <size> to proceed and accept the charge.
+Re-run with --force to size it at $(( PAYLOAD_GB + HEADROOM_GB )) GB, or --disk-size <size>, and accept the charge.
 Standard persistent disk is about \$0.04 per GB per month.
 EOF
 			[ "$FORCE" -eq 1 ] || exit 1
-			TARGET_GB=$MAX_DATA_GB
+			TARGET_GB=$(( PAYLOAD_GB + HEADROOM_GB ))
 			echo "--force given: continuing at ${TARGET_GB} GB" >&2
 		fi
 	fi

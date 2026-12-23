@@ -53,6 +53,8 @@ assert st.index('down') < st.index('up -d'), 'start brings up before tearing dow
 sup=body['/var/lib/bwgc/supervise-stack.sh']
 assert 'up -d' in sup, 'supervisor never starts anything'
 assert 'down' not in sup, 'supervisor tears the stack down'
+# Docker creates a missing bind source, .env included, as a directory.
+assert 'bitwarden_gcloud/.env' in sup and 'bitwarden_gcloud/.env' in st, 'stack starts before .env exists'
 
 # /var is mounted noexec on COS: execve on a script there fails 203/EXEC, so
 # every reference to one must go through an interpreter.
