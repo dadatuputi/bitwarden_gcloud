@@ -381,10 +381,11 @@ say "Step 2: seed the vault"
 token=$(on_q "$INSTANCE" "docker exec backup curl -s -X POST http://bitwarden:80/identity/accounts/register/send-verification-email \
   -H 'Content-Type: application/json' \
   -d '{\"email\":\"$SEED_EMAIL\",\"name\":\"e2e\"}'")
-out=$(on_q "$INSTANCE" "docker exec backup curl -s -o /dev/null -w '%{http_code}' -X POST http://bitwarden:80/identity/accounts/register/finish \
+out=$(on_q "$INSTANCE" "docker exec backup curl -s -o /tmp/register.out -w '%{http_code}' -X POST http://bitwarden:80/identity/accounts/register/finish \
   -H 'Content-Type: application/json' \
   -d '{\"email\":\"$SEED_EMAIL\",\"emailVerificationToken\":\"$token\",\"masterPasswordHash\":\"e2e-fixture-not-a-real-hash-0000000000000000\",\"userSymmetricKey\":\"2.e2e-fixture|e2e-fixture|e2e-fixture\",\"kdf\":0,\"kdfIterations\":600000}'")
 expect "$out" 200 "an account is registered through the API (HTTP status)"
+[ "$out" = 200 ] || { echo "       verification token: ${token:-<empty>}"; on_q "$INSTANCE" 'docker exec backup cat /tmp/register.out' | head -c 600 | sed 's/^/       /'; echo; }
 out=$(on_q "$INSTANCE" 'docker exec backup sqlite3 /data/db.sqlite3 "select email from users"')
 expect "$out" "$SEED_EMAIL" "the account is in the database"
 write_marker() { on "$INSTANCE" "sudo mkdir -p ~/bitwarden_gcloud/bitwarden/attachments && printf '%s' '$ID' | sudo tee ~/bitwarden_gcloud/bitwarden/attachments/e2e-marker >/dev/null"; }
@@ -434,11 +435,6 @@ expect "$out" "$want" "the replacement runs milestone $want"
 out=$(gcloud compute instances describe "$NEW_INSTANCE" --zone "$ZONE" --format='value(metadata.items.cos-update-strategy)' 2>/dev/null)
 expect "$out" update_enabled "the replacement has OS updates enabled"
 wait_for "the vault" 300 vault_alive "$NEW_INSTANCE" || exit 1
-# The tunnel and Caddy images download in the background while the checks
-# run, instead of inside the switches below.
-on "$NEW_INSTANCE" "cd $MOUNT/bitwarden_gcloud && nohup bash -c '. ~/.bwgc-compose.sh; \
-  COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml COMPOSE_PROFILES=caddy-only compose pull -q' \
-  </dev/null >/dev/null 2>&1 &" || true
 verify_on_disk "$NEW_INSTANCE" "after upgrade"
 
 # ---------------------------------------------------------------------------
