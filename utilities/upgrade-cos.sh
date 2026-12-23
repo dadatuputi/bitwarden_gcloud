@@ -485,24 +485,36 @@ emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME" > "$CC"
 
 PHASE=
 on_exit() {
+	set +e
 	case "$PHASE" in
 	down)
-		echo "" >&2
-		echo "Stopped before the replacement existed. Bringing $INSTANCE back up." >&2
+		echo ""
+		echo "Stopped before the replacement existed. Bringing $INSTANCE back up."
 		if [ -n "${IP_RELEASED:-}" ]; then
 			gcloud compute instances add-access-config "$INSTANCE" --zone "$ZONE" \
-				--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP" || true
+				--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP"
 		fi
-		gcloud compute instances attach-disk "$INSTANCE" --disk "$DISK_NAME" \
-			--device-name "$DISK_NAME" --zone "$ZONE" >/dev/null 2>&1 || true
+		if [ "$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(status)')" = RUNNING ]; then
+			if on_vm "$INSTANCE" "mountpoint -q $MOUNT || sudo mount -t ext4 -o discard,defaults /dev/disk/by-id/google-$DISK_NAME $MOUNT; sudo systemctl start bwgc.service bwgc-supervise.timer"; then
+				echo "The vault is running again on $INSTANCE. Fix the cause and re-run."
+			else
+				echo "Could not restart the vault on $INSTANCE. On the instance: sudo systemctl start bwgc.service bwgc-supervise.timer"
+			fi
+			return
+		fi
+		if ! gcloud compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(disks[].deviceName)' | grep -q "$DISK_NAME"; then
+			gcloud compute instances attach-disk "$INSTANCE" --disk "$DISK_NAME" \
+				--device-name "$DISK_NAME" --zone "$ZONE" || \
+				echo "Could not reattach $DISK_NAME. Attach it (device name $DISK_NAME) before starting $INSTANCE."
+		fi
 		if gcloud compute instances start "$INSTANCE" --zone "$ZONE"; then
-			echo "$INSTANCE is running again with $DISK_NAME, on its old milestone. Fix the cause and re-run." >&2
+			echo "$INSTANCE is starting on its old milestone; cloud-init mounts $DISK_NAME and starts the vault. Fix the cause and re-run."
 		else
-			echo "Could not start $INSTANCE. Attach $DISK_NAME (device name $DISK_NAME) and start it by hand." >&2
+			echo "Could not start $INSTANCE. Start it by hand once $DISK_NAME is attached."
 		fi
 		;;
 	deleted)
-		cat >&2 <<EOF
+		cat <<EOF
 
 $INSTANCE is deleted and $NEW_INSTANCE was not built. Your vault is intact on
 $DISK_NAME, and a backup is in $LOCAL_BACKUP_DIR. Build the replacement by hand:
@@ -511,16 +523,18 @@ $DISK_NAME, and a backup is in $LOCAL_BACKUP_DIR. Build the replacement by hand:
       --machine-type $MACHINE_TYPE --image-family $IMAGE_FAMILY --image-project cos-cloud \\
       --boot-disk-size $BOOT_SIZE --boot-disk-type pd-standard \\
       --disk name=$DISK_NAME,device-name=$DISK_NAME,mode=rw,boot=no \\
-      --metadata-from-file user-data=$CC --metadata cos-update-strategy=update_enabled \\
-      ${OLD_TAGS:+--tags $OLD_TAGS }${RESERVED_IP:+--address $RESERVED_IP}
+      --metadata-from-file user-data=$CC$META_EXTRA --metadata cos-update-strategy=update_enabled \\
+      ${OLD_TAGS:+--tags $OLD_TAGS }${OLD_TIER:+--network-tier $OLD_TIER }${NO_SA:+--no-service-account }${NO_SCOPES:+--no-scopes }${OLD_SCOPES:+--scopes $OLD_SCOPES }${OLD_SA:+--service-account $OLD_SA }${OLD_LABELS:+--labels $OLD_LABELS }${OLD_NETWORK:+--network $OLD_NETWORK }${OLD_SUBNET:+--subnet $OLD_SUBNET }${RESERVED_IP:+--address $RESERVED_IP}
 
-The cloud-config at $CC is temporary; copy it somewhere safe first.
+The files named there are temporary; copy them somewhere safe first.
 EOF
 		;;
 	esac
 }
-trap on_exit EXIT
-trap 'exit 130' INT HUP TERM
+RECOVERY_LOG="$LOCAL_BACKUP_DIR/upgrade-recovery.log"
+trap 'on_exit 2>&1 | tee -a "$RECOVERY_LOG" >&2' EXIT
+trap 'exit 130' INT TERM
+trap 'exec >>"$RECOVERY_LOG" 2>&1; exit 129' HUP
 
 say "Step 2/7: stop the stack and release the data disk"
 # cd out of the mount before unmounting it: a shell cannot unmount the
@@ -556,8 +570,8 @@ fi
 
 if [ "$DELETE_FIRST" -eq 1 ]; then
 	say "Destroying the old instance before building the replacement"
-	PHASE=deleted
 	gcloud compute instances delete "$INSTANCE" --zone "$ZONE" --quiet
+	PHASE=deleted
 	echo "old instance and boot disk deleted. Nothing to fall back to by design."
 fi
 
@@ -678,6 +692,7 @@ on_vm "$NEW_INSTANCE" "set -e; \
   # sides created a network called bitwarden_gcloud_default one millisecond
   # apart, after which every container start failed with "network ... is
   # ambiguous (2 matches found on name)". Wait for the unit instead.
+  install_compose_helper "$NEW_INSTANCE"
   printf 'waiting for bwgc.service to start the stack'
   k=0
   STACK_STATE=
@@ -696,7 +711,6 @@ on_vm "$NEW_INSTANCE" "set -e; \
   	echo "Your vault is on $DISK_NAME. Check: gcloud compute ssh $NEW_INSTANCE --zone $ZONE --command 'sudo journalctl -u bwgc.service -b --no-pager'" >&2
   	exit 1
   fi
-  install_compose_helper "$NEW_INSTANCE"
   on_vm "$NEW_INSTANCE" "docker ps --format '{{.Names}}\t{{.Status}}'"
 
 say "Step 6/7: verify"

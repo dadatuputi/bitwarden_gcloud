@@ -117,7 +117,7 @@ case "$1 $2" in
 		*network.basename*)        printf '%s\n' "${MOCK_NETWORK-default}" ;;
 		*subnetwork*)              printf '%s\n' "${MOCK_SUBNET-default}" ;;
 		*natIP*)                   printf '%s\n' "${MOCK_NATIP-35.1.2.3}" ;;
-		*status*)                  printf 'RUNNING\n' ;;
+		*status*)                  printf '%s\n' "${MOCK_STATUS-RUNNING}" ;;
 		*)                         printf '\n' ;;
 		esac
 		;;

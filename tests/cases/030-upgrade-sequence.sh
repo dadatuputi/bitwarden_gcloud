@@ -79,10 +79,10 @@ assert_before "$CALLS" "instances create vault-old-129" "instances delete vault-
 	"--overlap creates the replacement before deleting the old instance"
 assert_before "$CALLS" "delete-access-config vault-old" "instances create vault-old-129" \
 	"--overlap frees the reserved address from the stopped instance first"
-MOCK_FAIL_CREATE=1
-export MOCK_FAIL_CREATE
+MOCK_FAIL_CREATE=1 MOCK_STATUS=TERMINATED
+export MOCK_FAIL_CREATE MOCK_STATUS
 run_upgrade --overlap
-unset MOCK_FAIL_CREATE
+unset MOCK_FAIL_CREATE MOCK_STATUS
 assert_status "$UPGRADE_STATUS" 1 "a failed create under --overlap exits non-zero"
 assert_contains "$CALLS" "add-access-config vault-old" "and gives the address back to the old instance"
 assert_contains "$CALLS" "attach-disk vault-old --disk bwgc-data" "reattaches the data disk to it"

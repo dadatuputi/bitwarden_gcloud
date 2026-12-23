@@ -11,6 +11,8 @@
 # Safe to re-run: every step checks whether it has already been done.
 
 set -eu
+# shellcheck disable=SC2034
+SSH_USER=
 
 DISK_NAME=bwgc-data
 DEFAULT_DATA_GB=15
@@ -126,6 +128,7 @@ STACK_DOWN=0
 META_WRITTEN=0
 BACKUP_META=
 roll_back() {
+	set +e
 	[ "$STACK_DOWN" -eq 1 ] || return 0
 	cat >&2 <<EOF
 
@@ -145,7 +148,8 @@ EOF
 		echo "Could not restart the vault. On the instance: cd ~/bitwarden_gcloud && docker-compose up -d" >&2
 }
 trap roll_back EXIT
-trap 'exit 130' INT HUP TERM
+trap 'exit 130' INT TERM
+trap 'exec >>"$HOME/bwgc-migrate-recovery.log" 2>&1; exit 129' HUP
 
 
 # Two different states look alike here. The copy is on the disk either way; what

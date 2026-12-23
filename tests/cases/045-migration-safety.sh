@@ -39,10 +39,11 @@ assert_contains "$mig" "trap roll_back EXIT" "an exit before the reboot puts the
 assert_contains "$mig" "remove-metadata \"\$INSTANCE\" --zone \"\$ZONE\" --keys user-data" \
 	"and undoes the metadata it wrote"
 
-assert_contains "$mig" "trap 'exit 130' INT HUP TERM" "Ctrl-C and a dropped session also roll back"
+assert_contains "$mig" "trap 'exit 130' INT TERM" "Ctrl-C rolls back"
+assert_contains "$mig" "exit 129' HUP" "so does a dropped session, logging where the terminal has gone"
 assert_contains "$mig" ".bwgc-copying" "an unfinished copy is marked, so a re-run copies again instead of resuming"
 assert_contains "$mig" "Not copying over it." "an existing deployment on the disk is never overwritten"
-assert_contains "$upg" "trap on_exit EXIT" "the upgrade puts the old instance back on an early exit"
+assert_contains "$upg" "trap 'on_exit" "the upgrade puts the old instance back on an early exit"
 first_confirm=$(printf '%s' "$upg" | grep -n 'confirm "Stop $INSTANCE and delete it' | cut -d: -f1)
 first_stop=$(printf '%s' "$upg" | grep -n 'gcloud compute instances stop' | head -1 | cut -d: -f1)
 if [ -n "$first_confirm" ] && [ -n "$first_stop" ] && [ "$first_confirm" -lt "$first_stop" ]; then
