@@ -121,6 +121,10 @@ assert_status "$UPGRADE_STATUS" 0 "a create that went through despite its error 
 assert_contains "$OUTPUT" "reported an error, but it exists" "and says so"
 assert_not_contains "$CALLS" "instances start vault-old " "the old instance is not started against the same disk"
 
+run_upgrade --new-instance Vault_New
+assert_status "$UPGRADE_STATUS" 1 "an invalid replacement name is refused"
+assert_not_contains "$CALLS" "backup.sh" "before anything runs"
+
 MOCK_NEW_EXISTS=1
 export MOCK_NEW_EXISTS
 run_upgrade

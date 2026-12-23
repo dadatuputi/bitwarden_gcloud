@@ -9,7 +9,8 @@
 # Run from Cloud Shell, or anywhere with gcloud authenticated.
 #
 # By default the old instance is deleted before the replacement is built. With
-# --overlap or --keep-old it is only stopped, and rollback is starting it again.
+# --overlap or --keep-old it is only stopped, without its data disk or a
+# reserved address; the closing message gives the command that swaps back.
 
 set -eu
 
@@ -175,6 +176,10 @@ fi
 echo "image in $ZONE: $IMAGE_NAME"
 
 [ -n "$NEW_INSTANCE" ] || NEW_INSTANCE="${INSTANCE}-${MILESTONE}"
+if ! printf '%s' "$NEW_INSTANCE" | grep -qE '^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$'; then
+	echo "'$NEW_INSTANCE' is not a valid instance name (lowercase, at most 63 characters). Name one with --new-instance. Nothing has been changed." >&2
+	exit 1
+fi
 if gcloud compute instances describe "$NEW_INSTANCE" --zone "$ZONE" >/dev/null 2>&1; then
 	echo "$NEW_INSTANCE already exists. Delete it, or name another with --new-instance. Nothing has been changed." >&2
 	exit 1
@@ -293,7 +298,9 @@ if [ "$DELETE_FIRST" -eq 1 ]; then
 	echo "  $DISK_NAME is detached first and keeps your vault. There is no way back"
 	echo "  to the old milestone afterwards."
 else
-	echo "  $INSTANCE is stopped, not deleted. Rollback is starting it again."
+	echo "  $INSTANCE is stopped, not deleted, and loses $DISK_NAME (and a reserved"
+	echo "  address) to the replacement. Starting it alone does not roll back; the"
+	echo "  command that swaps back is printed at the end."
 fi
 [ "$CURRENT" = "$MILESTONE" ] && echo "  NOTE: already on milestone $MILESTONE."
 confirm "Proceed?"

@@ -42,7 +42,7 @@ cat > "$HELPER" <<'BWGCEOF'
 # Sourced, not executed: /home is noexec. Defines compose and docker-compose.
 compose() {
   if docker compose version >/dev/null 2>&1; then
-    docker compose "$@"
+    (cd "$(pwd -P)" && docker compose "$@")
   else
     docker run --rm \
       -v /var/run/docker.sock:/var/run/docker.sock \
