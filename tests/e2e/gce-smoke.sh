@@ -86,7 +86,6 @@ command -v gcloud >/dev/null 2>&1 || { echo "gcloud not found" >&2; exit 1; }
 export CLOUDSDK_CORE_PROJECT="$PROJECT"
 # Never prompt: key generation, host keys, confirmations.
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
-REGION=${ZONE%-*}
 
 # ---------------------------------------------------------------------------
 # Reporting. Same shape as tests/lib-assert.sh, kept local so this file runs
@@ -140,17 +139,20 @@ cf_restore_original() {
 cleanup_id() {
 	say "Cleaning up bwgc-e2e=$1"
 	if tier2; then cf_restore_original || echo "could not restore $CF_TEST_HOSTNAME; check the zone" >&2; fi
-	for inst in $(gcloud compute instances list --filter="$(label_filter "$1")" --format='value(name)' 2>/dev/null); do
-		echo "deleting instance $inst"
-		gcloud compute instances delete "$inst" --zone "$ZONE" --quiet >/dev/null 2>&1 || echo "  (already gone)"
+	gcloud compute instances list --filter="$(label_filter "$1")" --format='value(name,zone.basename())' 2>/dev/null |
+	while read -r inst z; do
+		echo "deleting instance $inst in $z"
+		gcloud compute instances delete "$inst" --zone "$z" --quiet >/dev/null || echo "  could not delete $inst" >&2
 	done
-	for disk in $(gcloud compute disks list --filter="$(label_filter "$1") OR name~^bwgc-e2e-$1" --format='value(name)' 2>/dev/null); do
-		echo "deleting disk $disk"
-		gcloud compute disks delete "$disk" --zone "$ZONE" --quiet >/dev/null 2>&1 || echo "  (already gone)"
+	gcloud compute disks list --filter="$(label_filter "$1") OR name~^bwgc-e2e-$1" --format='value(name,zone.basename())' 2>/dev/null |
+	while read -r disk z; do
+		echo "deleting disk $disk in $z"
+		gcloud compute disks delete "$disk" --zone "$z" --quiet >/dev/null || echo "  could not delete $disk" >&2
 	done
-	for addr in $(gcloud compute addresses list --filter="name~^bwgc-e2e-$1" --format='value(name)' 2>/dev/null); do
-		echo "deleting address $addr"
-		gcloud compute addresses delete "$addr" --region "$REGION" --quiet >/dev/null 2>&1 || echo "  (already gone)"
+	gcloud compute addresses list --filter="name~^bwgc-e2e-$1" --format='value(name,region.basename())' 2>/dev/null |
+	while read -r addr r; do
+		echo "deleting address $addr in $r"
+		gcloud compute addresses delete "$addr" --region "$r" --quiet >/dev/null || echo "  could not delete $addr" >&2
 	done
 }
 
@@ -567,8 +569,11 @@ wait_for "caddy on the instance" 180 on_caddy || true
 hdrs=$(on_q "$NEW_INSTANCE" "curl -skI --max-time 10 --resolve $DOMAIN:443:127.0.0.1 https://$DOMAIN/alive")
 case "$hdrs" in *"HTTP/"*" 200"*) code=200 ;; *) code=$(printf '%s' "$hdrs" | head -1) ;; esac
 expect "$code" 200 "caddy: the vault answers over TLS on the instance"
-case "$hdrs" in *"X-Frame-Options: DENY"*|*"x-frame-options: DENY"*) xfo=yes ;; *) xfo=no ;; esac
+if printf '%s' "$hdrs" | grep -qi '^strict-transport-security:' && printf '%s' "$hdrs" | grep -qi '^x-frame-options: *SAMEORIGIN'; then xfo=yes; else xfo=no; fi
 expect "$xfo" yes "caddy: the security headers are applied"
+conn=$(on_q "$NEW_INSTANCE" "curl -skI --max-time 10 --resolve $DOMAIN:443:127.0.0.1 https://$DOMAIN/webauthn-connector.html")
+if printf '%s' "$conn" | grep -qi '^x-frame-options:'; then xfo=blocked; else xfo=frameable; fi
+expect "$xfo" frameable "caddy: the WebAuthn connector page can be framed"
 case "$hdrs" in *"Server:"*|*"server:"*) srv=shown ;; *) srv=hidden ;; esac
 expect "$srv" hidden "caddy: the Server header is removed"
 expect "$(http_code --resolve "$DOMAIN:443:$IP" "https://$DOMAIN/alive")" 200 "caddy: the vault answers from outside at $IP:443"

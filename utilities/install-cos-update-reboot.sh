@@ -19,6 +19,7 @@ SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 DISK_NAME="${BWGC_DISK_NAME:-bwgc-data}"
 MOUNT="${BWGC_MOUNT:-/mnt/disks/bwgc}"
 REBOOT_TIME="${BWGC_REBOOT_TIME:-06:00}"
+check_reboot_time "$REBOOT_TIME"
 
 if [ -r /etc/os-release ] && grep -q '^ID=cos' /etc/os-release 2>/dev/null; then
 	cat >&2 <<'EOF'
@@ -35,16 +36,20 @@ OUT=$(mktemp)
 emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME" > "$OUT"
 
 cat <<EOF
+This cloud-config also mounts the vault data disk ($DISK_NAME) and starts the stack
+from it. A deployment still in the home directory needs migrate-to-data-disk.sh,
+which applies it for you, not this.
+
 Write this cloud-config to your instance metadata:
 
     gcloud compute instances add-metadata INSTANCE --zone ZONE \\
         --metadata-from-file user-data=$OUT \\
         --metadata cos-update-strategy=update_enabled
 
-Then reboot so cloud-init applies it:
+Then reboot from inside the instance so cloud-init applies it. Stopping and
+starting it instead releases an ephemeral external IP:
 
-    gcloud compute instances stop INSTANCE --zone ZONE
-    gcloud compute instances start INSTANCE --zone ZONE
+    gcloud compute ssh INSTANCE --zone ZONE --command 'sync; sudo systemctl reboot'
 
 Verify afterwards:
 

@@ -27,6 +27,7 @@ ASSUME_YES=0
 RESERVE_IP=1
 KEEP_OLD=0
 DELETE_FIRST=1
+BOOT_SIZE_SET=0
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$SCRIPT_DIR/lib-bwgc-cloudinit.sh"
@@ -83,7 +84,7 @@ while [ $# -gt 0 ]; do
 	--image-family) IMAGE_FAMILY="$2"; shift 2 ;;
 	--disk-name) DISK_NAME="$2"; shift 2 ;;
 	--mount) MOUNT="$2"; shift 2 ;;
-	--boot-size) BOOT_SIZE="$2"; shift 2 ;;
+	--boot-size) BOOT_SIZE="$2"; BOOT_SIZE_SET=1; shift 2 ;;
 	--boot-disk-device-name) BOOT_DISK_NAME="$2"; shift 2 ;;
 	--reboot-time) REBOOT_TIME="$2"; shift 2 ;;
 	--keep-old) KEEP_OLD=1; DELETE_FIRST=0; shift ;;
@@ -97,6 +98,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$INSTANCE" ] && [ -n "$ZONE" ] || { usage >&2; exit 2; }
+check_reboot_time "$REBOOT_TIME"
 command -v gcloud >/dev/null 2>&1 || { echo "gcloud not found. Run this from Cloud Shell." >&2; exit 1; }
 
 # compose on these instances is a shell alias in ~/.bash_alias, which a
@@ -189,41 +191,6 @@ EOF
 fi
 echo "image in $ZONE: $IMAGE_NAME"
 
-# The boot disk is whatever the image declares it needs. Google has said 10 GB
-# for every COS milestone since 2019.
-#
-# The data disk is 15 GB, and the free tier covers 30 GB of pd-standard in
-# total, so a boot disk above 15 GB no longer fits alongside it. That has never
-# happened; if it does, stop rather than silently start billing.
-DATA_DISK_GB=15
-IMAGE_MIN=$(gcloud compute images describe-from-family "$IMAGE_FAMILY" \
-	--project cos-cloud --zone "$ZONE" --format="value(diskSizeGb,image.diskSizeGb)" 2>/dev/null | tr -d '\t' || true)
-
-if [ -n "$IMAGE_MIN" ]; then
-	if [ "$IMAGE_MIN" -gt "$DATA_DISK_GB" ]; then
-		cat >&2 <<EOF
-
-STOPPING: $IMAGE_FAMILY requires a ${IMAGE_MIN}GB boot disk.
-
-The data disk is ${DATA_DISK_GB}GB and the free tier covers 30GB of pd-standard
-in total, so a ${IMAGE_MIN}GB boot disk alongside it would bill.
-
-This needs a decision rather than a default. Either accept the charge:
-
-    $0 --instance $INSTANCE --zone $ZONE --boot-size ${IMAGE_MIN}GB
-
-or shrink the data disk first. Disks cannot be shrunk in place, so that means
-creating a smaller one and restoring the vault onto it.
-EOF
-		exit 1
-	fi
-	REQUESTED=$(printf '%s' "$BOOT_SIZE" | sed 's/[^0-9]//g')
-	if [ -n "$REQUESTED" ] && [ "$REQUESTED" -lt "$IMAGE_MIN" ]; then
-		echo "$IMAGE_FAMILY requires at least ${IMAGE_MIN}GB; raising boot disk to ${IMAGE_MIN}GB" >&2
-		BOOT_SIZE="${IMAGE_MIN}GB"
-	fi
-fi
-
 [ -n "$NEW_INSTANCE" ] || NEW_INSTANCE="${INSTANCE}-${MILESTONE}"
 
 CURRENT=$(on_vm "$INSTANCE" 'grep -h ^VERSION= /etc/os-release | cut -d= -f2' 2>/dev/null | tr -d '\r' || echo unknown)
@@ -263,6 +230,41 @@ $(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" --format="value(d
 Nothing has been changed.
 EOF
 	exit 1
+fi
+
+# The boot disk is whatever the image declares it needs, and the free tier
+# covers 30 GB of pd-standard in total, boot and data together.
+DATA_DISK_GB=$(gcloud compute disks describe "$DISK_NAME" --zone "$ZONE" \
+	--format='value(sizeGb)' 2>/dev/null || true)
+case "$DATA_DISK_GB" in ''|*[!0-9]*) DATA_DISK_GB=15 ;; esac
+IMAGE_MIN=$(gcloud compute images describe-from-family "$IMAGE_FAMILY" \
+	--project cos-cloud --zone "$ZONE" --format="value(diskSizeGb,image.diskSizeGb)" 2>/dev/null | tr -d '\t' || true)
+
+if [ -n "$IMAGE_MIN" ]; then
+	if [ "$BOOT_SIZE_SET" -eq 0 ] && [ $(( IMAGE_MIN + DATA_DISK_GB )) -gt 30 ]; then
+		cat >&2 <<EOF
+
+STOPPING: $IMAGE_FAMILY requires a ${IMAGE_MIN}GB boot disk.
+
+The data disk is ${DATA_DISK_GB}GB and the free tier covers 30GB of pd-standard
+in total, so a ${IMAGE_MIN}GB boot disk alongside it would bill.
+
+This needs a decision rather than a default. Either accept the charge:
+
+    $0 --instance $INSTANCE --zone $ZONE --boot-size ${IMAGE_MIN}GB
+
+or shrink the data disk first. Disks cannot be shrunk in place, so that means
+creating a smaller one and restoring the vault onto it.
+
+Nothing has been changed.
+EOF
+		exit 1
+	fi
+	REQUESTED=$(printf '%s' "$BOOT_SIZE" | sed 's/[^0-9]//g')
+	if [ -n "$REQUESTED" ] && [ "$REQUESTED" -lt "$IMAGE_MIN" ]; then
+		echo "$IMAGE_FAMILY requires at least ${IMAGE_MIN}GB; raising boot disk to ${IMAGE_MIN}GB" >&2
+		BOOT_SIZE="${IMAGE_MIN}GB"
+	fi
 fi
 
 say "Plan"
@@ -377,6 +379,28 @@ OLD_MACHINE=$(_field "machineType.basename()")
 OLD_NETWORK=$(_field "networkInterfaces[0].network.basename()")
 OLD_SUBNET=$(_field "networkInterfaces[0].subnetwork.basename()")
 OLD_NATIP=$(_field "networkInterfaces[0].accessConfigs[0].natIP")
+OLD_TIER=$(_field "networkInterfaces[0].accessConfigs[0].networkTier")
+OLD_AC_NAME=$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
+	--format="value(networkInterfaces[0].accessConfigs[0].name)" 2>/dev/null || true)
+NO_SA=
+NO_SCOPES=
+[ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SA" ] && NO_SA=1
+[ -s "$INSTANCE_SNAPSHOT" ] && [ -z "$OLD_SCOPES" ] && NO_SCOPES=1
+
+# Instance metadata other than what the cloud-config sets, such as
+# enable-oslogin, block-project-ssh-keys and ssh-keys.
+META_DIR=$(mktemp -d)
+META_EXTRA=
+for key in $(_field "metadata.items[].key" | tr ',' ' '); do
+	case "$key" in user-data|cos-update-strategy) continue ;; *[!A-Za-z0-9_-]*) continue ;; esac
+	if ! val=$(gcloud compute instances describe "$INSTANCE" --zone "$ZONE" \
+		--format="value(metadata.items.$key)"); then
+		echo "could not read the $key metadata from $INSTANCE. Nothing has been changed." >&2
+		exit 1
+	fi
+	printf '%s' "$val" > "$META_DIR/$key"
+	META_EXTRA="$META_EXTRA,$key=$META_DIR/$key"
+done
 
 # The machine type is not hardcoded: an instance that was resized would
 # otherwise be silently put back to e2-micro.
@@ -389,7 +413,9 @@ echo "carrying over:"
 echo "  machine type     ${MACHINE_TYPE}"
 echo "  tags             ${OLD_TAGS:-none}"
 echo "  scopes           ${OLD_SCOPES:-default}"
-echo "  service account  ${OLD_SA:-default}"
+echo "  service account  ${OLD_SA:-none}"
+echo "  metadata         user-data, cos-update-strategy$(printf '%s' "$META_EXTRA" | sed 's/=[^,]*//g; s/,/, /g')"
+echo "  network tier     ${OLD_TIER:-default}"
 echo "  labels           ${OLD_LABELS:-none}"
 echo "  network          ${OLD_NETWORK:-default}/${OLD_SUBNET:-default}"
 
@@ -415,7 +441,8 @@ if [ -n "$OLD_NATIP" ]; then
 		REGION=${ZONE%-*}
 		PROMOTED_IP_NAME="${INSTANCE}-ip"
 		if gcloud compute addresses create "$PROMOTED_IP_NAME" \
-			--addresses "$OLD_NATIP" --region "$REGION" >/dev/null 2>&1; then
+			--addresses "$OLD_NATIP" --region "$REGION" \
+			${OLD_TIER:+--network-tier "$OLD_TIER"} >/dev/null 2>&1; then
 			echo "  external IP      $OLD_NATIP (was ephemeral, now reserved as '$PROMOTED_IP_NAME')"
 			RESERVED_IP=$PROMOTED_IP_NAME
 		else
@@ -438,7 +465,8 @@ say "Step 2/7: stop the stack and release the data disk"
 # filesystem it is standing in. Docker also keeps the directory referenced
 # briefly after containers are removed, so retry rather than failing on the
 # first attempt, and say what is holding it if it never releases.
-on_vm "$INSTANCE" "$COMPOSE_SRC set -e; cd $MOUNT/bitwarden_gcloud && compose down; cd /; \
+if ! on_vm "$INSTANCE" "$COMPOSE_SRC set -e; sudo systemctl stop bwgc-supervise.timer bwgc-supervise.service bwgc.service 2>/dev/null || true; \
+  cd $MOUNT/bitwarden_gcloud && compose down; cd /; \
   for i in 1 2 3 4 5 6; do \
     if sudo umount $MOUNT 2>/dev/null; then echo UNMOUNTED; exit 0; fi; \
     sleep 5; \
@@ -446,10 +474,22 @@ on_vm "$INSTANCE" "$COMPOSE_SRC set -e; cd $MOUNT/bitwarden_gcloud && compose do
   echo 'could not unmount $MOUNT after 30 seconds' >&2; \
   sudo lsof +f -- $MOUNT 2>/dev/null | head -10 >&2 || true; \
   ls -l /proc/*/cwd 2>/dev/null | grep $MOUNT >&2 || true; \
-  exit 1"
+  exit 1"; then
+	on_vm "$INSTANCE" 'sudo systemctl start bwgc.service bwgc-supervise.timer' || \
+		echo "Could not restart the vault on $INSTANCE. On the instance: sudo systemctl start bwgc.service bwgc-supervise.timer" >&2
+	echo "The data disk could not be released. The vault was restarted on $INSTANCE; nothing else has changed." >&2
+	exit 1
+fi
 gcloud compute instances stop "$INSTANCE" --zone "$ZONE"
 gcloud compute instances detach-disk "$INSTANCE" --disk "$DISK_NAME" --zone "$ZONE"
 echo "data disk detached and safe"
+# A stopped instance keeps its static address, so the replacement could not take it.
+if [ "$DELETE_FIRST" -eq 0 ] && [ -n "${RESERVED_IP:-}" ] && [ -n "$OLD_AC_NAME" ]; then
+	gcloud compute instances delete-access-config "$INSTANCE" --zone "$ZONE" \
+		--access-config-name "$OLD_AC_NAME"
+	echo "released $OLD_NATIP from $INSTANCE for the replacement"
+	IP_RELEASED=1
+fi
 
 if [ "$DELETE_FIRST" -eq 1 ]; then
 	say "Destroying the old instance before building the replacement"
@@ -472,7 +512,7 @@ fi
 say "Step 3/7: create the replacement with the disk attached from first boot"
 CC=$(mktemp)
 emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME" > "$CC"
-gcloud compute instances create "$NEW_INSTANCE" \
+if ! gcloud compute instances create "$NEW_INSTANCE" \
 	--zone "$ZONE" \
 	--machine-type "$MACHINE_TYPE" \
 	--image-family "$IMAGE_FAMILY" \
@@ -481,15 +521,26 @@ gcloud compute instances create "$NEW_INSTANCE" \
 	--boot-disk-type pd-standard \
 	--boot-disk-device-name "${BOOT_DISK_NAME:-$NEW_INSTANCE}" \
 	--disk "name=$DISK_NAME,device-name=$DISK_NAME,mode=rw,boot=no" \
-	--metadata-from-file user-data="$CC" \
+	--metadata-from-file "user-data=$CC$META_EXTRA" \
 	--metadata cos-update-strategy=update_enabled \
 	${OLD_TAGS:+--tags "$OLD_TAGS"} \
+	${OLD_TIER:+--network-tier "$OLD_TIER"} \
+	${NO_SA:+--no-service-account} \
+	${NO_SCOPES:+--no-scopes} \
 	${OLD_SCOPES:+--scopes "$OLD_SCOPES"} \
 	${OLD_SA:+--service-account "$OLD_SA"} \
 	${OLD_LABELS:+--labels "$OLD_LABELS"} \
 	${OLD_NETWORK:+--network "$OLD_NETWORK"} \
 	${OLD_SUBNET:+--subnet "$OLD_SUBNET"} \
-	${RESERVED_IP:+--address "$RESERVED_IP"}
+	${RESERVED_IP:+--address "$RESERVED_IP"}; then
+	if [ -n "${IP_RELEASED:-}" ]; then
+		gcloud compute instances add-access-config "$INSTANCE" --zone "$ZONE" \
+			--access-config-name "$OLD_AC_NAME" --address "$OLD_NATIP" || \
+			echo "Could not give $OLD_NATIP back to $INSTANCE. Before starting it: gcloud compute instances add-access-config $INSTANCE --zone $ZONE --address $OLD_NATIP" >&2
+	fi
+	echo "Creating $NEW_INSTANCE failed. Your vault is intact on $DISK_NAME." >&2
+	exit 1
+fi
 
 say "Step 4/7: waiting for the new instance"
 # Tunable so the test harness does not wait five minutes for a mocked host.

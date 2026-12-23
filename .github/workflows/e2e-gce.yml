@@ -133,16 +133,21 @@ jobs:
           echo "E2E_IMAGE_ARGS=$args" >> "$GITHUB_ENV"
 
       - name: Run the end-to-end test
+        env:
+          E2E_ZONE: ${{ inputs.zone || 'us-central1-a' }}
+          LEGACY_FAMILY: ${{ inputs.legacy_family }}
+          TARGET_FAMILY: ${{ inputs.target_family }}
+          KEEP: ${{ inputs.keep == true && '--keep' || '' }}
         run: |
           # shellcheck disable=SC2086
           ./tests/e2e/gce-smoke.sh $E2E_IMAGE_ARGS \
             --project "${{ vars.GCP_PROJECT }}" \
-            --zone "${{ inputs.zone || 'us-central1-a' }}" \
+            --zone "$E2E_ZONE" \
             --id "$E2E_ID" \
             --ref "${{ github.sha }}" \
-            ${{ inputs.legacy_family && format('--legacy-family {0}', inputs.legacy_family) || '' }} \
-            ${{ inputs.target_family && format('--target-family {0}', inputs.target_family) || '' }} \
-            ${{ inputs.keep == true && '--keep' || '' }}
+            ${LEGACY_FAMILY:+--legacy-family "$LEGACY_FAMILY"} \
+            ${TARGET_FAMILY:+--target-family "$TARGET_FAMILY"} \
+            $KEEP
 
       # The script deletes its own resources on exit; this covers a runner
       # that was killed before it could, and puts the test hostname's DNS
@@ -150,19 +155,23 @@ jobs:
       # Skipped when --keep was asked for.
       - name: Delete this run's resources
         if: always() && inputs.keep != true
+        env:
+          E2E_ZONE: ${{ inputs.zone || 'us-central1-a' }}
         run: |
           ./tests/e2e/gce-smoke.sh \
             --project "${{ vars.GCP_PROJECT }}" \
-            --zone "${{ inputs.zone || 'us-central1-a' }}" \
+            --zone "$E2E_ZONE" \
             --cleanup-only --id "$E2E_ID"
 
       # Anything a previous run left behind, whatever its id.
       - name: Sweep resources older than three hours
         if: always()
+        env:
+          E2E_ZONE: ${{ inputs.zone || 'us-central1-a' }}
         run: |
           ./tests/e2e/gce-smoke.sh \
             --project "${{ vars.GCP_PROJECT }}" \
-            --zone "${{ inputs.zone || 'us-central1-a' }}" \
+            --zone "$E2E_ZONE" \
             --sweep
 
       # gcloud compute ssh adds each run's new key to the project's metadata.

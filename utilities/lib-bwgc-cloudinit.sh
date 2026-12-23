@@ -71,6 +71,12 @@ exit $RC
 BWGCEOF
 }
 
+check_reboot_time() {
+	case "$1" in [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) return 0 ;; esac
+	echo "reboot time must be HH:MM, 24-hour: $1" >&2
+	exit 2
+}
+
 emit_cloud_config() {
 	_disk="$1"
 	_mount="$2"

@@ -18,11 +18,8 @@
 
   encode zstd gzip
 
-  # If you want to use FIDO2 WebAuthn, set X-Frame-Options to "SAMEORIGIN" or the Browser will block those requests
-  # No path matcher here on purpose. In Caddy v2 a bare "/" is an *exact*
-  # path match, so "header / { ... }" applied these headers to the root
-  # document only, leaving /admin, /api/* and /identity/* without them.
-  # An empty matcher applies them to every response from this site.
+  # Vaultwarden sets X-Frame-Options, X-Content-Type-Options, X-Robots-Tag and
+  # X-XSS-Protection itself, and leaves X-Frame-Options off the MFA connector pages.
   header {
        # Enable HTTP Strict Transport Security (HSTS)
        Strict-Transport-Security "max-age=31536000;"
@@ -30,14 +27,6 @@
        # can serve HTTPS. Note that "preload" is effectively irreversible
        # for up to max-age once you submit the domain to the preload list.
        # Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
-       # Disable cross-site filter (XSS)
-       X-XSS-Protection "0"
-       # Disallow the site to be rendered within a frame (clickjacking protection)
-       X-Frame-Options "DENY"
-       # Prevent search engines from indexing (optional)
-       X-Robots-Tag "noindex, nofollow"
-       # Disallow sniffing of X-Content-Type-Options
-       X-Content-Type-Options "nosniff"       
        # Server name remove
        -Server
        # Remove X-Powered-By though this shouldn't be an issue, better opsec to remove

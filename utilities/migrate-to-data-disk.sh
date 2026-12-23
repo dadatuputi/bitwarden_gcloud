@@ -65,6 +65,7 @@ while [ $# -gt 0 ]; do
 	*) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
 	esac
 done
+check_reboot_time "$REBOOT_TIME"
 
 if [ "$PRINT_ONLY" -eq 1 ]; then
 	emit_cloud_config "$DISK_NAME" "$MOUNT" "$REBOOT_TIME"
@@ -169,6 +170,30 @@ EOF
 fi
 
 install_compose_helper
+
+STACK_DOWN=0
+META_WRITTEN=0
+BACKUP_META=
+roll_back() {
+	[ "$STACK_DOWN" -eq 1 ] || return 0
+	cat >&2 <<EOF
+
+Stopped before the reboot. Putting the vault back in ~/bitwarden_gcloud, where
+it was, and clearing the data disk. Re-running this script starts again.
+EOF
+	if [ "$META_WRITTEN" -eq 1 ]; then
+		if [ -s "$BACKUP_META" ]; then
+			gcloud compute instances add-metadata "$INSTANCE" --zone "$ZONE" --metadata-from-file user-data="$BACKUP_META"
+		else
+			gcloud compute instances remove-metadata "$INSTANCE" --zone "$ZONE" --keys user-data
+		fi || echo "Could not restore the user-data metadata. The original is in $BACKUP_META." >&2
+	fi
+	on_vm "cd /; sudo rm -rf $MOUNT/bitwarden_gcloud; sudo umount $MOUNT" || \
+		echo "Could not clear the data disk. Before re-running, on the instance: sudo rm -rf $MOUNT/bitwarden_gcloud && sudo umount $MOUNT" >&2
+	on_vm "$COMPOSE_SRC cd ~/bitwarden_gcloud && compose up -d" || \
+		echo "Could not restart the vault. On the instance: cd ~/bitwarden_gcloud && docker-compose up -d" >&2
+}
+trap roll_back EXIT
 
 
 # Two different states look alike here. The copy is on the disk either way; what
@@ -501,6 +526,7 @@ on_vm "set -e; DEV=/dev/disk/by-id/google-$DISK_NAME; \
 # rsync runs under sudo: the containers write as root, so attachments, the RSA
 # keys and Caddy's certificate store are not readable by the invoking user.
 # -a preserves ownership, which vaultwarden expects to be unchanged.
+STACK_DOWN=1
 if ! on_vm "$COMPOSE_SRC set -e; cd ~/bitwarden_gcloud && compose down; \
   echo 'copying deployment (excluding local backups, which are already offsite)'; \
   sudo rsync -a --delete --exclude 'bitwarden/backups/' ~/bitwarden_gcloud/ $MOUNT/bitwarden_gcloud/; \
@@ -517,16 +543,7 @@ if ! on_vm "$COMPOSE_SRC set -e; cd ~/bitwarden_gcloud && compose down; \
   echo \"files: \$SRC_N source, \$DST_N copied\"; \
   [ \"\$DST_N\" -ge \"\$SRC_N\" ] || { echo 'fewer files on the data disk than in the source' >&2; exit 1; }; \
   sudo du -sh $MOUNT/bitwarden_gcloud"; then
-	cat >&2 <<EOF
-
-The copy failed. Restarting the vault at its original location so it is not
-left offline, then stopping.
-
-Nothing on the data disk is trusted after a partial copy. Re-running this
-script starts the copy again from scratch.
-EOF
-	on_vm "$COMPOSE_SRC cd ~/bitwarden_gcloud && compose up -d" || \
-		echo "Could not restart the vault automatically. Do it by hand: cd ~/bitwarden_gcloud && docker-compose up -d" >&2
+	echo "The copy failed. Nothing on the data disk is trusted after a partial copy." >&2
 	exit 1
 fi
 
@@ -605,6 +622,7 @@ else
 	echo
 	sed 's/^/  /' "$CC"
 fi
+META_WRITTEN=1
 gcloud compute instances add-metadata "$INSTANCE" --zone "$ZONE" \
 	--metadata-from-file user-data="$CC" \
 	--metadata cos-update-strategy=update_enabled
@@ -626,6 +644,7 @@ confirm "Reboot $INSTANCE now to prove the mount survives?"
 BOOT_ID=$(on_vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '\r')
 # ssh dies with the host it is running on, so a non-zero exit here is the
 # reboot working rather than a failure. The boot id below is what proves it.
+STACK_DOWN=0
 on_vm 'sync; sudo systemctl reboot' >/dev/null 2>&1 || :
 echo "waiting for the instance to come back..."
 # Tunable so the test harness does not wait five minutes for a mocked host.
