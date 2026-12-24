@@ -60,7 +60,9 @@ build, which v4 also dropped. What protects logins instead:
 - Vaultwarden's own per-address rate limits, on by default: 10 login or 2FA attempts in a burst,
   then one a minute (`LOGIN_RATELIMIT_*`); 3 admin logins, then one per 5 minutes. The admin
   page is off unless `ADMIN_TOKEN` is set. Caddy passes the real client address, so the limits
-  apply per client.
+  apply per client. That still allows about 1,440 guesses a day from one address and never
+  bans; `bwgc.sh env set LOGIN_RATELIMIT_SECONDS=300` cuts it to about 290 at little cost to a
+  household.
 - Every guess costs the attacker the client-side key derivation (600,000 PBKDF2 rounds by
   default), and two-step login stops a guessed password.
 - The country block above, for those who want it.
