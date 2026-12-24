@@ -15,7 +15,7 @@ mkdir -p "$T/bin"
 cat > "$T/bin/gcloud" <<'EOF'
 #!/bin/sh
 # State: $G/i/<name>/{status,disk,ip,tags,settings}, $G/a/<name> holds an address.
-"$GTREE" check "$@" 2>> "$REFUSED" || { echo "ERROR: (gcloud) refused: $*" >&2; exit 2; }
+for a; do printf "'%s' " "$(printf '%s' "$a" | sed "s/'/'\\\\''/g")"; done >> "$CALLS"; echo >> "$CALLS"
 while [ $# -gt 0 ]; do case "$1" in --project|--account) shift 2 ;; --quiet) shift ;; *) break ;; esac; done
 printf '%s\n' "$*" >> "$G/calls"
 I=$G/i
@@ -140,8 +140,9 @@ case "$1 $2 $3" in
 esac
 EOF
 chmod +x "$T/bin/gcloud"
-export PATH="$T/bin:$PATH" BWGC_WAIT_SLEEP=0 BWGC_WAIT_TRIES=3 GTREE="$V4/tests/gcloud-tree.sh" REFUSED="$T/refused"
-: > "$T/refused"
+GCLOUD=$(command -v gcloud) || { echo "these tests need gcloud, to parse each call"; exit 1; }
+export PATH="$T/bin:$PATH" BWGC_WAIT_SLEEP=0 BWGC_WAIT_TRIES=3 CALLS="$T/calls" GCLOUD
+: > "$T/calls"
 
 # The fake knows the conversion script by this marker.
 grep -q '^echo CONVERTED$' "$V4/bwgc.sh" || { echo "bwgc.sh no longer ends its conversion with CONVERTED" >&2; exit 1; }
@@ -258,8 +259,8 @@ echo "CN AU" > "$G/v3-countries"; : > "$G/fw-broken"
 # shellcheck disable=SC2086
 check "  and when that fails the migration still finishes, with a warning" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && grep -q "countries --instance v4 --zone us-east1-b CN,AU" "$T/out"'
 
-check "every gcloud call is a real command with flags it takes" '[ ! -s "$T/refused" ] || { sort -u "$T/refused" > "$T/out"; false; }'
-check "  and every call written in v4 is too" '"$GTREE" audit "$V4"/bwgc.sh "$V4"/host/*.sh "$V4"/tests/gce/*.sh "$V4"/tests/gce/*.md "$V4"/docs/*.md "$V4"/README.md "$V4"/../.github/workflows/v4.yml > "$T/out" 2>&1'
+check "gcloud accepts every call made here" '"$V4"/tests/gcloud-parse.sh check "$T/calls" > "$T/out" 2>&1'
+check "  and every call written in v4" '"$V4"/tests/gcloud-parse.sh audit "$V4"/bwgc.sh "$V4"/host/*.sh "$V4"/tests/gce/*.sh "$V4"/tests/gce/*.md "$V4"/docs/*.md "$V4"/README.md "$V4"/../.github/workflows/v4.yml > "$T/out" 2>&1'
 
 echo
 echo "$pass passed, $fail failed"

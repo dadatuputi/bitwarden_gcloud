@@ -55,10 +55,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install shellcheck and cloud-init
+      - name: Install shellcheck, cloud-init and gcloud
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q shellcheck cloud-init python3-yaml
+          command -v gcloud >/dev/null || sudo snap install google-cloud-cli --classic
 
       - name: Shellcheck
         run: shellcheck -s sh -S warning -e SC2034,SC2016,SC2254,SC1091 v4/bwgc.sh v4/lib-cloud-config.sh v4/host/*.sh v4/image/bwgc v4/tests/*.sh v4/tests/gce/*.sh
