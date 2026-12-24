@@ -22,11 +22,11 @@ now() { date -u +%s; }
 stamp() { now > "$STATE/$1"; }
 
 # The image a unit runs: repo@sha256:..., from the state file.
-digest_of() { cat "$STATE/$1.digest" 2>/dev/null; }
+digest_of() { cat "$STATE/$1.digest" 2>/dev/null || true; }
 set_digest() { # set_digest <unit> <ref>
 	cur=$(digest_of "$1")
 	if [ -n "$cur" ] && [ "$cur" != "$2" ]; then printf '%s\n' "$cur" > "$STATE/$1.prev"; fi
-	printf '%s\n' "$2" > "$STATE/$1.digest.tmp" && mv "$STATE/$1.digest.tmp" "$STATE/$1.digest"
+	printf '%s\n' "$2" > "$STATE/$1.digest.$$" && mv "$STATE/$1.digest.$$" "$STATE/$1.digest"
 }
 
 # What a tag points at once pulled, as repo@sha256:...

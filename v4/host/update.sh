@@ -65,6 +65,10 @@ check_unit() { # check_unit <unit> <repo:tag>
 	fi
 	new=$(pulled_digest "$tag") || { log "no digest for $tag"; return 1; }
 	cur=$(digest_of "$unit")
+	if [ -z "$cur" ] && [ "$BOOTSTRAP" -eq 0 ]; then
+		log "no image recorded for $unit; its unit sets one when it starts"
+		return 1
+	fi
 	[ "$new" = "$cur" ] && return 0
 	[ "$new" = "$(cat "$STATE/rejected" 2>/dev/null)" ] && { log "$new failed before; waiting for another"; return 0; }
 

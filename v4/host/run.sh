@@ -17,7 +17,8 @@ pre() {
 	require_mount
 	mkdir -p "$STATE" "$BACKUPS"
 	chmod 700 "$STATE"
-	docker network inspect bwgc >/dev/null 2>&1 || docker network create bwgc >/dev/null
+	docker network inspect bwgc >/dev/null 2>&1 || docker network create bwgc >/dev/null 2>&1 \
+		|| docker network inspect bwgc >/dev/null
 
 	if [ -z "$(digest_of bwgc)" ]; then
 		set_digest bwgc "$BWGC_INITIAL"
