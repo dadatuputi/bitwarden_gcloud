@@ -3,7 +3,7 @@
 # data disk, with docker, systemctl and the other host commands as shims.
 set -eu
 V4=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d); trap 'chmod -R u+w "$T"; rm -rf "$T"' EXIT
 pass=0; fail=0
 ok() { pass=$((pass + 1)); echo "ok   $1"; }
 bad() { fail=$((fail + 1)); echo "FAIL $1"; [ ! -s "$T/out" ] || sed 's/^/     /' "$T/out" | tail -15; }
@@ -136,7 +136,7 @@ echo "SMTP_PASSWORD=old" >> "$MNT/vaultwarden.env"
 check "a secret also in the env file is taken out of it, as Vaultwarden refuses both" 'host run.sh pre vaultwarden && ! grep -q "^SMTP_PASSWORD=" "$MNT/vaultwarden.env"'
 touch "$FB/sm-down"
 check "a restart while Secret Manager is out of reach uses this boot's copy" 'host run.sh pre vaultwarden && grep -q "read earlier this boot" "$T/out" && [ -f "$S/SMTP_PASSWORD" ]'
-rm -rf "$S" "$BWGC_RUN/bwgc-secrets.fails"
+chmod -R u+w "$S"; rm -rf "$S" "$BWGC_RUN/bwgc-secrets.fails"
 check "with no copy yet, vaultwarden does not start" '! host run.sh pre vaultwarden && grep -q "no secrets yet" "$T/out" && [ ! -e "$S" ]'
 check "  and the next try waits longer" '[ "$(cat "$BWGC_RUN/bwgc-secrets.fails")" = 1 ]'
 rm -f "$FB/sm-down"

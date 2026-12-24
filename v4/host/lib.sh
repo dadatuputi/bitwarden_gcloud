@@ -123,6 +123,7 @@ recover() { # recover <unit>; the caller holds the lock
 # reaches the disk or docker's container config.
 SECRETS=${BWGC_RUN:-/run}/bwgc-secrets
 metadata() { curl -sf --max-time 10 -H 'Metadata-Flavor: Google' "http://169.254.169.254/computeMetadata/v1/$1"; }
+rm_secrets() { for d; do [ ! -d "$d" ] || chmod -R u+w "$d"; rm -rf "$d"; done; }
 fetch_secrets() {
 	fails=${BWGC_RUN:-/run}/bwgc-secrets.fails
 	n=$(cat "$fails" 2>/dev/null || echo 0)
@@ -140,7 +141,7 @@ fetch_secrets() {
 		log "could not read secret $SECRET from Secret Manager (try $((n + 1)))"
 		return 1
 	fi
-	new=$SECRETS.new; rm -rf "$new"
+	new=$SECRETS.new; rm_secrets "$new"
 	(
 		umask 077; mkdir "$new"
 		printf '%s' "$data" | base64 -d | while IFS= read -r kv || [ -n "$kv" ]; do
@@ -150,9 +151,9 @@ fetch_secrets() {
 			printf '%s' "${kv#*=}" > "$new/$k"
 		done
 		chown -R 1000:1000 "$new"; chmod 0500 "$new"; chmod 0400 "$new"/* 2>/dev/null || true
-	) || { rm -rf "$new"; log "could not write the secrets"; return 1; }
-	rm -rf "$SECRETS.old"; [ ! -d "$SECRETS" ] || mv "$SECRETS" "$SECRETS.old"
-	mv "$new" "$SECRETS"; rm -rf "$SECRETS.old" "$fails"
+	) || { rm_secrets "$new"; log "could not write the secrets"; return 1; }
+	rm_secrets "$SECRETS.old"; [ ! -d "$SECRETS" ] || mv "$SECRETS" "$SECRETS.old"
+	mv "$new" "$SECRETS"; rm_secrets "$SECRETS.old"; rm -f "$fails"
 }
 
 # The mail settings and the sign-up setting, not the vault's other secrets;
