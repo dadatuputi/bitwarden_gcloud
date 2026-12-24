@@ -35,6 +35,9 @@ jobs:
       - name: Unit tests
         run: v4/tests/unit.sh
 
+      - name: First boot tests
+        run: v4/tests/firstboot.sh
+
       - name: Build the image
         run: docker build --build-arg BWGC_VERSION=test-${{ github.sha }} -t bwgc-v4:test v4/image
 

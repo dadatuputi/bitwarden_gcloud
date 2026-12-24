@@ -12,7 +12,8 @@
 #   --cleanup-only ID delete what the run with that id created
 #
 # Every resource is named bwgctest-v4-<id>... and labelled bwgctest=<id>, and
-# is deleted when the script exits, whatever happened.
+# is deleted when the script exits, whatever happened. After a failure the
+# instances' logs are saved to ./v4-gce-logs-<id> first.
 #
 # APIs the project needs enabled: compute.googleapis.com iap.googleapis.com
 #   oslogin.googleapis.com storage.googleapis.com iam.googleapis.com
@@ -106,8 +107,26 @@ cleanup() {
 }
 if [ -n "$CLEAN_ID" ]; then cleanup; exit 0; fi
 
+JOURNAL='sudo journalctl -b --no-pager -n 400 -u vaultwarden -u bwgc -u bwgc-update -u bwgc-backup -u bwgc-check -u bwgc-firewall -u cloud-init -u cloud-final; sudo docker ps -a; sudo ls -la /mnt/disks/bwgc/state'
+save_logs() { # instance logs into ./v4-gce-logs-<id>, before cleanup deletes them
+	LOGS=$PWD/v4-gce-logs-$ID
+	mkdir -p "$LOGS" || return 0
+	for i in $(g compute instances list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
+		mine "$i" || continue
+		echo "saving logs of $i"
+		g compute instances get-serial-port-output "$i" --zone "$ZONE" > "$LOGS/$i-serial.log" 2>&1 || true
+		case "$i" in
+		"$P-v3") c='sudo journalctl -b --no-pager -n 400; sudo docker ps -a'; f= ;;
+		*) c=$JOURNAL; f=--tunnel-through-iap ;;
+		esac
+		# shellcheck disable=SC2086
+		on "$i" "$c" $f > "$LOGS/$i-journal.log" 2>&1 || cat "$WORK/err" >> "$LOGS/$i-journal.log" 2>/dev/null || true
+	done
+	echo "instance logs are in $LOGS"
+}
 finish() {
 	st=$?
+	if [ "$FAILED" -gt 0 ] || [ "$st" -ne 0 ]; then save_logs || true; fi
 	if [ "$KEEP" -eq 1 ]; then echo "--keep: clean up with $0 --project $PROJECT --zone $ZONE --account $ACCOUNT --cleanup-only $ID"
 	else cleanup; fi
 	rm -rf "$WORK"
@@ -122,7 +141,7 @@ trap 'exit 130' INT TERM
 B() { cmd=$1; shift; ( cd "$WORK" && "$V4/bwgc.sh" "$cmd" --project "$PROJECT" --zone "$ZONE" --account "$ACCOUNT" --yes "$@" ); }
 on() { # on <instance> <command> [gcloud ssh flags]; stdin goes to the command
 	i=$1; c=$2; shift 2
-	if g compute ssh "$i" --zone "$ZONE" "$@" --command "$c" -- -o LogLevel=ERROR > "$WORK/out" 2>"$WORK/err"; then s=0; else s=$?; fi
+	if g compute ssh "$i" --zone "$ZONE" "$@" --command "$c" -- -o LogLevel=ERROR -o ConnectTimeout=30 > "$WORK/out" 2>"$WORK/err"; then s=0; else s=$?; fi
 	tr -d '\r' < "$WORK/out"
 	return "$s"
 }

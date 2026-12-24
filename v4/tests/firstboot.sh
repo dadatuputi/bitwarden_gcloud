@@ -1,0 +1,170 @@
+#!/bin/sh
+# Runs the host scripts exactly as the cloud-config ships them, on an empty
+# data disk, with docker, systemctl and the other host commands as shims.
+set -eu
+V4=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+pass=0; fail=0
+ok() { pass=$((pass + 1)); echo "ok   $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1"; [ ! -s "$T/out" ] || sed 's/^/     /' "$T/out" | tail -15; }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+
+R=ghcr.io/dadatuputi/bitwarden_gcloud
+VR=ghcr.io/dani-garcia/vaultwarden
+d() { printf '%s@sha256:%064d' "$1" "$2"; }
+B1=$(d $R 1) B2=$(d $R 2) V1=$(d $VR 1) V2=$(d $VR 2)
+
+"$V4/bwgc.sh" print-cloud-config --domain vault.example.com --email me@example.com \
+	--image "$R:4" --image-digest "$B1" --vaultwarden-image "$VR:latest-alpine" > "$T/cc.yaml"
+mkdir -p "$T/lib" "$T/bin"
+python3 - "$T/cc.yaml" "$T/lib" <<'EOF'
+import sys, yaml, os
+d = yaml.safe_load(open(sys.argv[1]))
+for f in d["write_files"]:
+    if f["path"].startswith("/var/lib/bwgc/"):
+        open(os.path.join(sys.argv[2], os.path.basename(f["path"])), "w").write(f["content"])
+EOF
+for f in "$T"/lib/*; do sed -i "s#/var/lib/bwgc/#$T/lib/#g" "$f"; done
+
+# --- shims -----------------------------------------------------------------------
+cat > "$T/bin/docker" <<'EOF'
+#!/bin/sh
+printf 'docker %s\n' "$*" >> "$FB/calls"
+for a; do [ -n "$a" ] || { echo "docker: empty argument" >&2; exit 125; }; done
+norm() { printf '%s' "$1" | tr 'A-Z,\t' 'a-z  ' | tr -s ' ' | sed 's/^ //; s/ $//'; }
+case "$1" in
+network)
+	case "$2" in
+	inspect) [ -e "$FB/net" ] ;;
+	create) mkdir "$FB/net" 2>/dev/null || { echo "network with name bwgc already exists" >&2; exit 1; } ;;
+	esac ;;
+pull) [ ! -e "$FB/pull-fails" ] ;;
+image) cat "$FB/tag-$(printf '%s' "$3" | tr '/:' '__')" ;;
+exec)
+	case "$*" in
+	*"/vaultwarden backup") : > "$MNT/data/db_20261224_000000.sqlite3" ;;
+	*" curl "*) [ "$(cat "$FB/health")" = ok ] ;;
+	esac ;;
+run)
+	shift; cmd=
+	while [ $# -gt 0 ]; do
+		case "$1" in *@sha256:*) shift; cmd="$*"; break ;; esac
+		shift
+	done
+	case "$cmd" in
+	"") ;;
+	"bwgc verify-"*) [ ! -e "$FB/verify-fails" ] ;;
+	"bwgc backup") echo x > "$MNT/backups/bwgc-20261224.tar.gz"; echo bwgc-20261224.tar.gz ;;
+	"bwgc check") echo "all checks passed" ;;
+	"bwgc countryblock")
+		printf '# countries: %s\n' "$(norm "$COUNTRIES")" > "$MNT/caddy/custom/countryblock.caddy" ;;
+	*) echo "docker shim: unknown job $cmd" >&2; exit 1 ;;
+	esac ;;
+esac
+EOF
+cat > "$T/bin/curl" <<'EOF'
+#!/bin/sh
+case "$*" in
+*--resolve*) [ "$(cat "$FB/health")" = ok ] && printf 200 || printf 502 ;;
+*metadata*) exit 22 ;;
+*) exit 7 ;;
+esac
+EOF
+cat > "$T/bin/find" <<'EOF'
+#!/bin/sh
+case " $* " in *" -uid "*) exit 0 ;; esac
+exec /usr/bin/find "$@"
+EOF
+printf '#!/bin/sh\nprintf "systemctl %%s\\n" "$*" >> "$FB/calls"\n' > "$T/bin/systemctl"
+printf '#!/bin/sh\necho 1000\n' > "$T/bin/stat"
+for c in mountpoint chown sleep; do printf '#!/bin/sh\nexit 0\n' > "$T/bin/$c"; done
+chmod +x "$T"/bin/*
+PATH=$T/bin:$PATH
+export PATH
+
+# new_disk <name> [config edits...]: an empty disk and its own config and fake state.
+new_disk() {
+	n=$1; shift
+	MNT=$T/$n/disk FB=$T/$n/fb BWGC_CONFIG=$T/$n/config
+	export MNT FB BWGC_CONFIG
+	mkdir -p "$MNT" "$FB"
+	sed "s#^MOUNT=.*#MOUNT='$MNT'#" "$T/lib/config" > "$BWGC_CONFIG"
+	for e; do printf '%s\n' "$e" >> "$BWGC_CONFIG"; done
+	echo ok > "$FB/health"
+	tag "$R:4" "$B1"; tag "$VR:latest-alpine" "$V1"
+}
+tag() { printf '%s\n' "$2" > "$FB/tag-$(printf '%s' "$1" | tr '/:' '__')"; }
+host() { sh "$T/lib/$1" "$2" "$3" > "$T/out" 2>&1; }
+run_() { f=$1; shift; s=0; sh "$T/lib/$f" "$@" > "$T/out" 2>&1 || s=$?; return "$s"; }
+st() { cat "$MNT/state/$1" 2>/dev/null || true; }
+called() { grep -q -- "$1" "$FB/calls"; }
+
+# --- a new disk, both units starting at once -------------------------------------
+new_disk fresh "VW_INITIAL='$V1'"
+s1=0; s2=0
+sh "$T/lib/run.sh" pre bwgc > "$T/pre-bwgc" 2>&1 & p1=$!
+sh "$T/lib/run.sh" pre vaultwarden > "$T/pre-vw" 2>&1 & p2=$!
+wait "$p1" || s1=$?; wait "$p2" || s2=$?
+cat "$T/pre-bwgc" "$T/pre-vw" > "$T/out"
+check "run.sh pre bwgc succeeds on an empty disk" '[ "$s1" = 0 ]'
+check "run.sh pre vaultwarden succeeds at the same time" '[ "$s2" = 0 ]'
+check "bwgc is pinned to the install digest" '[ "$(st bwgc.digest)" = "$B1" ]'
+check "vaultwarden is pinned to the install digest" '[ "$(st vaultwarden.digest)" = "$V1" ]'
+check "the install digest of vaultwarden was verified" 'called "bwgc verify-vaultwarden $V1"'
+check "both env files exist" '[ -s "$MNT/bwgc.env" ] && [ -s "$MNT/vaultwarden.env" ]'
+check "no country block without COUNTRIES" '[ ! -e "$MNT/caddy/custom/countryblock.caddy" ]'
+check "run.sh start bwgc runs the pinned digest" 'host run.sh start bwgc && called "docker run --rm --name bwgc .* $B1\$"'
+check "run.sh start vaultwarden runs the pinned digest" 'host run.sh start vaultwarden && called "docker run --rm --name vaultwarden .* $V1\$"'
+check "pre again (a restart) succeeds" 'host run.sh pre bwgc && host run.sh pre vaultwarden'
+
+check "update.sh with nothing new succeeds" 'run_ update.sh'
+check "it stamps last-update-ok" '[ -n "$(st last-update-ok)" ]'
+check "backup.sh succeeds on the first day" 'run_ backup.sh'
+check "it stamps last-backup-ok" '[ -n "$(st last-backup-ok)" ] && [ -s "$MNT/backups/bwgc-20261224.tar.gz" ]'
+check "it leaves no snapshot behind" '! ls "$MNT/data"/db_*.sqlite3 >/dev/null 2>&1'
+check "check.sh succeeds on a new disk" 'run_ check.sh && grep -q "all checks passed" "$T/out"'
+
+# --- updates -----------------------------------------------------------------------
+tag "$R:4" "$B2"
+check "a healthy new bwgc is adopted" 'run_ update.sh && [ "$(st bwgc.digest)" = "$B2" ] && [ "$(st bwgc.prev)" = "$B1" ]'
+tag "$R:4" "$B1"; echo bad > "$FB/health"
+check "an unhealthy new bwgc is reverted" '! run_ update.sh && [ "$(st bwgc.digest)" = "$B2" ] && [ "$(st rejected)" = "$B1" ]'
+echo ok > "$FB/health"
+check "a rejected digest is not tried again" 'run_ update.sh && [ "$(st bwgc.digest)" = "$B2" ]'
+tag "$R:4" "$B2"
+
+tag "$VR:latest-alpine" "$V2"
+check "a new vaultwarden waits out the delay" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V1" ] && grep -q "adopting it in" "$T/out"'
+echo 0 > "$MNT/state/seen/$(printf %064d 2)"
+check "after the delay it is backed up and adopted" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V2" ] && grep -q "archived" "$T/out"'
+
+touch "$FB/verify-fails"; tag "$R:4" "$(d $R 3)"
+check "an image that fails verification is refused" '! run_ update.sh && [ "$(st bwgc.digest)" = "$B2" ] && grep -q REFUSED "$T/out"'
+rm -f "$FB/verify-fails"; tag "$R:4" "$B2"
+
+rm -f "$MNT/state/bwgc.digest"; tag "$R:4" "$(d $R 4)"; : > "$FB/calls"
+check "update.sh with no bwgc digest fails" '! run_ update.sh'
+check "and neither verifies nor records anything" '! called "verify-bwgc" && [ ! -e "$MNT/state/bwgc.digest" ]'
+check "the next pre pins the install digest again" 'host run.sh pre bwgc && [ "$(st bwgc.digest)" = "$B1" ]'
+tag "$R:4" "$B1"
+
+# --- country block -----------------------------------------------------------------
+printf 'COUNTRIES=CN, ru\n' >> "$MNT/bwgc.env"
+check "pre builds the country block when COUNTRIES is set" 'host run.sh pre bwgc && [ "$(head -1 "$MNT/caddy/custom/countryblock.caddy")" = "# countries: cn ru" ] && [ -n "$(st last-countryblock-ok)" ]'
+: > "$FB/calls"
+check "an unchanged country block does not restart bwgc" 'run_ update.sh && ! called "systemctl restart bwgc"'
+sed -i '/^COUNTRIES=/d' "$MNT/bwgc.env"
+check "removing COUNTRIES turns it off and restarts bwgc" 'run_ update.sh && [ ! -e "$MNT/caddy/custom/countryblock.caddy" ] && called "systemctl restart bwgc"'
+
+# --- first boot without a pinned Vaultwarden, vaultwarden unit first ----------------
+new_disk bootstrap
+check "run.sh pre vaultwarden alone succeeds on an empty disk" 'host run.sh pre vaultwarden'
+check "it pins the verified tag digest" '[ "$(st vaultwarden.digest)" = "$V1" ] && called "bwgc verify-vaultwarden $V1"'
+check "and the bwgc install digest" '[ "$(st bwgc.digest)" = "$B1" ]'
+new_disk bootstrap-refused
+touch "$FB/verify-fails"
+check "an unverified first Vaultwarden stops the unit" '! host run.sh pre vaultwarden && [ ! -e "$MNT/state/vaultwarden.digest" ]'
+
+echo
+echo "$pass passed, $fail failed"
+[ "$fail" -eq 0 ]
