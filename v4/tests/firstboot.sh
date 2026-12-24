@@ -38,12 +38,11 @@ network)
 	create) mkdir "$FB/net" 2>/dev/null || { echo "network with name bwgc already exists" >&2; exit 1; } ;;
 	esac ;;
 pull) [ ! -e "$FB/pull-fails" ] ;;
-inspect) if [ -e "$FB/vw-down" ]; then echo false; else echo true; fi ;;
 image) cat "$FB/tag-$(printf '%s' "$3" | tr '/:' '__')" ;;
 exec)
 	case "$*" in
 	*"/vaultwarden backup") [ ! -e "$FB/backup-fails" ] && : > "$MNT/data/db_20261224_000000.sqlite3" ;;
-	*" curl "*) [ "$(cat "$FB/health")" = ok ] ;;
+	*" curl "*) [ "$(cat "$FB/health")" = ok ] && [ ! -e "$FB/vw-down" ] ;;
 	esac ;;
 run)
 	shift; cmd=
@@ -77,6 +76,7 @@ EOF
 cat > "$T/bin/systemctl" <<EOF
 #!/bin/sh
 printf 'systemctl %s\n' "\$*" >> "\$FB/calls"
+[ "\$1:\$2" != restart:vaultwarden.service ] || rm -f "\$FB/vw-down"
 case "\$1:\$2" in
 start:vaultwarden.service|restart:vaultwarden.service|start:bwgc.service|restart:bwgc.service)
 	sh "$T/lib/run.sh" pre "\${2%.service}" >> "\$FB/pre.log" 2>&1 ;;
@@ -161,12 +161,11 @@ echo ok > "$FB/health"
 rm -f "$MNT/state/vaultwarden.rejected"
 
 touch "$FB/vw-down" "$FB/backup-fails"; : > "$FB/calls"
-check "a Vaultwarden that is down is updated without a live backup" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V3" ] && ! called "vaultwarden backup" && grep -q "not running" "$T/out"'
+check "a Vaultwarden that is down is updated without a live backup" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V3" ] && ! called "vaultwarden backup" && grep -q "not healthy; updating" "$T/out"'
 rm -f "$FB/vw-down" "$FB/backup-fails"
 printf '%s\n' "$V3" > "$MNT/state/vaultwarden.digest"; tag "$VR:latest-alpine" "$V3"
-printf '%s\n' "$V2" > "$MNT/state/bwgc.updating"
-check "updates are not marked working while an update is unfinished" '! run_ update.sh && grep -q "did not finish" "$T/out"'
-rm -f "$MNT/state/bwgc.updating"
+b=$(st bwgc.digest); printf '%s\n' "$b" > "$MNT/state/bwgc.updating"; : > "$FB/calls"
+check "update.sh first finishes an update that was cut off" 'run_ update.sh; grep -q "did not finish" "$T/out" && [ ! -e "$MNT/state/bwgc.updating" ] && called "systemctl restart bwgc"'
 printf '%s\n' "$V2" > "$MNT/state/vaultwarden.digest"; tag "$VR:latest-alpine" "$V2"
 mkdir -p "$MNT/state/failed-update-old"; touch -d '40 days ago' "$MNT/state/failed-update-old"
 run_ update.sh || true

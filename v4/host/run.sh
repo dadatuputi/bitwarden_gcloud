@@ -29,12 +29,7 @@ pre() {
 	# While update.sh holds the lock, the update itself is restarting the unit.
 	exec 8> "${BWGC_RUN:-/run}/bwgc.lock"
 	if [ -s "$STATE/$unit.updating" ] && flock -n 8; then
-		old=$(cat "$STATE/$unit.updating")
-		log "an update of $unit did not finish; going back to $old"
-		if [ "$unit" = vaultwarden ] && [ -s "$STATE/precopy/db.sqlite3" ]; then
-			put_back_copy
-		fi
-		set_digest "$unit" "$old"; rm -f "$STATE/$unit.prev" "$STATE/$unit.updating"
+		recover "$unit"
 	fi
 	exec 8>&-
 

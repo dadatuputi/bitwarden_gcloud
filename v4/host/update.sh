@@ -11,6 +11,10 @@ require_mount
 lock
 mkdir -p "$STATE/seen"
 FAILED=0
+for unit in bwgc vaultwarden; do
+	[ -s "$STATE/$unit.updating" ] || continue
+	recover "$unit" && systemctl restart "$unit.service" || FAILED=1
+done
 
 # First time a digest is seen, for the Vaultwarden delay.
 first_seen() { # first_seen <repo@sha256:...>
@@ -35,10 +39,10 @@ adopt() { # adopt <unit> <new ref>
 	if [ "$unit" = vaultwarden ]; then
 		# A Vaultwarden that is down can't be backed up live, and the new image may be
 		# its fix: the copy below, taken while it is stopped, is the safety net then.
-		if [ "$(docker inspect -f '{{.State.Running}}' vaultwarden 2>/dev/null)" = true ]; then
+		if healthy vaultwarden; then
 			sh /var/lib/bwgc/backup.sh || { log "the backup before the update failed; not updating"; return 1; }
 		else
-			log "vaultwarden is not running; updating with only the copy taken while it is stopped"
+			log "vaultwarden is not healthy; updating with only the copy taken while it is stopped"
 		fi
 		systemctl stop vaultwarden.service || return 1
 		rm -rf "$STATE/precopy" && mkdir -p "$STATE/precopy" || return 1

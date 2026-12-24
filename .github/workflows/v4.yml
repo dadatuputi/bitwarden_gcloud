@@ -35,6 +35,8 @@ permissions:
 
 # A newer push or pull request replaces an older test run; a dispatched
 # Google Cloud test, a run that publishes (master, tags, weekly) is never cut off.
+# GitHub keeps one waiting run per group, so a burst of pushes to master can
+# skip a publish in between; the next push or the weekly run catches up.
 concurrency:
   group: v4-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: >-

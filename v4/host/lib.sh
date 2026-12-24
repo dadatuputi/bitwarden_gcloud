@@ -106,3 +106,13 @@ put_back_copy() {
 	cp -a "$STATE/precopy"/. "$DATA"/ && same "$STATE/precopy/db.sqlite3" "$DATA/db.sqlite3" || return 1
 	log "database from before the update put back; the replaced one is in $aside"
 }
+
+# An update cut off by a crash or reboot goes back to the image before it.
+recover() { # recover <unit>; the caller holds the lock
+	old=$(cat "$STATE/$1.updating")
+	log "an update of $1 did not finish; going back to $old"
+	if [ "$1" = vaultwarden ] && [ -s "$STATE/precopy/db.sqlite3" ]; then
+		put_back_copy
+	fi
+	set_digest "$1" "$old"; rm -f "$STATE/$1.prev" "$STATE/$1.updating"
+}
