@@ -112,7 +112,8 @@ recover() { # recover <unit>; the caller holds the lock
 	old=$(cat "$STATE/$1.updating")
 	log "an update of $1 did not finish; going back to $old"
 	if [ "$1" = vaultwarden ] && [ -s "$STATE/precopy/db.sqlite3" ]; then
-		put_back_copy
+		put_back_copy || { log "COULD NOT PUT THE DATABASE BACK: the copy is in $STATE/precopy"; return 1; }
 	fi
-	set_digest "$1" "$old"; rm -f "$STATE/$1.prev" "$STATE/$1.updating"
+	set_digest "$1" "$old" || return 1
+	rm -f "$STATE/$1.prev" "$STATE/$1.updating"
 }

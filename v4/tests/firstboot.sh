@@ -83,6 +83,7 @@ start:vaultwarden.service|restart:vaultwarden.service|start:bwgc.service|restart
 esac
 EOF
 printf '#!/bin/sh\necho 1000\n' > "$T/bin/stat"
+printf '#!/bin/sh\n[ ! -e "$FB/cp-fails" ] || exit 1\nexec /bin/cp "$@"\n' > "$T/bin/cp"
 for c in mountpoint chown sleep; do printf '#!/bin/sh\nexit 0\n' > "$T/bin/$c"; done
 chmod +x "$T"/bin/*
 PATH=$T/bin:$PATH
@@ -165,11 +166,18 @@ check "a Vaultwarden that is down is updated without a live backup" 'run_ update
 rm -f "$FB/vw-down" "$FB/backup-fails"
 printf '%s\n' "$V3" > "$MNT/state/vaultwarden.digest"; tag "$VR:latest-alpine" "$V3"
 b=$(st bwgc.digest); printf '%s\n' "$b" > "$MNT/state/bwgc.updating"; : > "$FB/calls"
-check "update.sh first finishes an update that was cut off" 'run_ update.sh; grep -q "did not finish" "$T/out" && [ ! -e "$MNT/state/bwgc.updating" ] && called "systemctl restart bwgc"'
+check "update.sh first finishes an update that was cut off, with the unit stopped" 'run_ update.sh; grep -q "did not finish" "$T/out" && [ ! -e "$MNT/state/bwgc.updating" ] && [ "$(grep -m2 "systemctl [a-z]* bwgc" "$FB/calls" | tr "\n" " ")" = "systemctl stop bwgc.service systemctl start bwgc.service " ]'
+v=$(st vaultwarden.digest); printf '%s\n' "$v" > "$MNT/state/vaultwarden.updating"
+mkdir -p "$MNT/state/precopy"; echo "db before" > "$MNT/state/precopy/db.sqlite3"; echo "db live" > "$MNT/data/db.sqlite3"
+touch "$FB/cp-fails"; rm -rf "$MNT"/state/failed-update-*; : > "$FB/calls"
+check "when the database can't be put back, the marker stays and the unit stays stopped" '! run_ update.sh; [ -s "$MNT/state/vaultwarden.updating" ] && grep -q "COULD NOT PUT" "$T/out" && ! called "systemctl start vaultwarden"'
+check "  and the replaced database is kept aside" '[ "$(cat "$MNT"/state/failed-update-*/db.sqlite3)" = "db live" ]'
+rm -f "$FB/cp-fails" "$MNT/state/vaultwarden.updating"; rm -rf "$MNT/state/precopy" "$MNT"/state/failed-update-*
+echo "db live" > "$MNT/data/db.sqlite3"
 printf '%s\n' "$V2" > "$MNT/state/vaultwarden.digest"; tag "$VR:latest-alpine" "$V2"
-mkdir -p "$MNT/state/failed-update-old"; touch -d '40 days ago' "$MNT/state/failed-update-old"
+mkdir -p "$MNT/state/failed-update-old" "$MNT/state/failed-update-new"; touch -d '40 days ago' "$MNT/state/failed-update-old"
 run_ update.sh || true
-check "old failed-update copies are pruned" '[ ! -e "$MNT/state/failed-update-old" ] && ls -d "$MNT"/state/failed-update-* >/dev/null'
+check "old failed-update copies are pruned, newer ones kept" '[ ! -e "$MNT/state/failed-update-old" ] && [ -d "$MNT/state/failed-update-new" ]'
 
 mkdir -p "$MNT/state/precopy"; echo "db before the cut" > "$MNT/state/precopy/db.sqlite3"
 echo "db half migrated" > "$MNT/data/db.sqlite3"

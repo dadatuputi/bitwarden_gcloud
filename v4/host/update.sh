@@ -13,7 +13,8 @@ mkdir -p "$STATE/seen"
 FAILED=0
 for unit in bwgc vaultwarden; do
 	[ -s "$STATE/$unit.updating" ] || continue
-	recover "$unit" && systemctl restart "$unit.service" || FAILED=1
+	systemctl stop "$unit.service" || true
+	if recover "$unit"; then systemctl start "$unit.service" || FAILED=1; else FAILED=1; fi
 done
 
 # First time a digest is seen, for the Vaultwarden delay.
