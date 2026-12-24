@@ -44,7 +44,8 @@ same account share it):
 | Uptime check | every 15 minutes from 3 regions, about 9,000 runs a month | 1 million runs a project; alerts on uptime metrics are not charged | [Observability pricing](https://cloud.google.com/products/observability/pricing) |
 | VPC firewall rules | the allow rules, and the country block's deny rules | free | [Firewall pricing](https://cloud.google.com/firewall/pricing) |
 | Cloud Run job (country block only) | the weekly list refresh: about 1 minute of 1 vCPU and 512 MiB a week | 240,000 vCPU-seconds and 450,000 GiB-seconds a month, per billing account | [Cloud Run pricing: Jobs](https://cloud.google.com/run/pricing#jobs) |
-| Cloud Scheduler (country block only) | one job that starts the refresh weekly | 3 jobs a month per billing account (other projects on the same billing account count too) | [Cloud Scheduler pricing](https://cloud.google.com/scheduler/pricing) |
+| Cloud Scheduler (country block only) | one job that starts the refresh weekly | 3 jobs a month per billing account, not per project: schedulers in your other projects count too, and each one past 3 costs $0.10 a month | [Cloud Scheduler pricing](https://cloud.google.com/scheduler/pricing) |
+| Pulling the job's image (country block only) | Google's `google/cloud-sdk` image from Docker Hub, once a week | inbound data transfer is free | [VPC pricing](https://cloud.google.com/vpc/network-pricing) |
 | IAP TCP forwarding (ssh) | the operator's ssh | no charge | [IAP pricing](https://cloud.google.com/iap/pricing) |
 | IAM, service accounts and roles | one account with two grants; with the country block, a second account and two custom roles | free | [IAM pricing](https://cloud.google.com/iam/pricing) |
 | Cloud Shell | where bwgc.sh runs | free | [Free Tier: Cloud Shell](https://cloud.google.com/free/docs/free-cloud-features) |
@@ -99,10 +100,12 @@ aggregated country zones, at most 4,000 ranges per rule (Google allows 5,000). `
 carries a v3 install's `COUNTRIES` over.
 
 The lists change, so the rules keep up on their own. Every Sunday Cloud Scheduler starts a
-Cloud Run job (Google's `google/cloud-sdk` image, free within the limits above) that fetches
-the lists again and rewrites the rules. The job runs as its own service account, which may
-change firewall rules and nothing else; the vault's account may only read them, so a
-compromised vault cannot open the firewall. The vault's Monday check then mails you:
+Cloud Run job (Google's `google/cloud-sdk` image, pinned by digest when you run `countries`,
+free within the limits above) that fetches the lists again and rewrites the rules. The job runs
+as its own service account, which may change only firewall rules named `bwgc-block-*`; the
+vault's account may only read those rules, so a compromised vault cannot open the firewall.
+The job's account could still write any rule under that name, allow rules included, so it holds
+no other right and nothing else runs as it. The vault's Monday check then mails you:
 
 - that a country's list changed, and how many ranges it now has;
 - that the job kept the old rules because a list looked wrong (a range wider than /8, or more

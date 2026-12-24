@@ -129,7 +129,7 @@ cleanup() {
 	done
 	for m in "$SA_EMAIL:bwgcFirewallReader" "$CB_EMAIL:bwgcCountryBlock"; do
 		g projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:${m%%:*}" \
-			--role "projects/$PROJECT/roles/${m#*:}" --condition None >/dev/null 2>&1 || true
+			--role "projects/$PROJECT/roles/${m#*:}" --all >/dev/null 2>&1 || true
 	done
 	if [ -z "$CB_SA" ] && g iam service-accounts describe "$CB_EMAIL" >/dev/null 2>&1; then
 		del "service account" "$CB_EMAIL" iam service-accounts delete "$CB_EMAIL"
@@ -472,7 +472,9 @@ EOF
 		expect "$(g scheduler jobs describe "$P-countries" --location "$REGION" --format='value(schedule)')" "17 3 * * 0" "Cloud Scheduler runs the refresh job weekly"
 		expect "$(g run jobs describe "$P-countries" --region "$REGION" --format='value(spec.template.spec.template.spec.serviceAccountName)')" "$CB_EMAIL" "  as its own service account"
 		roles=$(g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$SA_EMAIL" --format='value(bindings.role)')
-		expect "$roles" "projects/$PROJECT/roles/bwgcFirewallReader" "  and the vault's account may only read firewall rules"
+		expect "$roles" "projects/$PROJECT/roles/bwgcFirewallReader" "  and the vault's account may only read the block rules"
+		cond=$(g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$CB_EMAIL" --format='value(bindings.condition.expression)')
+		expect_in "$cond" "projects/$PROJECT/global/firewalls/$P-block-" "  and the job's account may change only rules named $P-block-*"
 		try "the refresh job runs on Cloud Run" g run jobs execute "$P-countries" --region "$REGION" --wait || true
 		expect_in "$(g compute firewall-rules describe "$P-block-cn-1" --format='value(description)')" "checked=$today changed=$today" "  and leaves the status line current"
 		out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')

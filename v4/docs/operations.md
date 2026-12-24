@@ -72,16 +72,18 @@ Free VPC firewall rules (`bwgc-block-<country>-<n>`, priority 900, ahead of the 
 1000) drop HTTPS from those countries before it reaches the instance, so scanners there get no
 reply and cause no billed outbound traffic. The ranges come from ipdeny.com's aggregated
 lists. The command writes the rules, then sets up the weekly refresh: a Cloud Run job named
-`bwgc-countries`, run by its own service account (custom role `bwgcCountryBlock`: firewall
-rules only) and started by a Cloud Scheduler job every Sunday at 03:17 UTC. The vault's account
-gets `bwgcFirewallReader` (list firewall rules, nothing else) so that its Monday check can read
-the status line the job leaves on each country's first rule, and mail you when a list changed,
+`bwgc-countries`, run by its own service account (custom role `bwgcCountryBlock`, granted with an
+IAM condition so it reaches only rules named `bwgc-block-*`) and started by a Cloud Scheduler
+job every Sunday at 03:17 UTC. The vault's account gets `bwgcFirewallReader` (read one rule by
+name, under the same condition), and the instance's `bwgc-country-rules` metadata names the
+rules, so that its Monday check can read the status line the job leaves on each country's
+first rule, and mail you when a list changed,
 when the job kept the old rules because a list looked wrong, or when the job stopped running.
 A list that looked wrong leaves every rule as it was. To accept a list that really grew by
 half, run `BWGC_CB_FORCE=1 v4/bwgc.sh countries ...`. The job's log is in the Cloud console
-under Cloud Run, Jobs. Cloud Run keeps the image a job was deployed with, so after each run
-the job moves itself to the newest `google/cloud-sdk:alpine` for the next week (it may update
-and start its own job, and act as its own account, nothing more). `countries ... off` and `rollback` delete the job, the schedule and the
+under Cloud Run, Jobs. The job runs the `google/cloud-sdk:alpine` digest current when you last
+ran `countries`; run it again now and then to move to Google's newer one. Its only work is
+firewall API calls, so an older gcloud does no harm. `countries ... off` and `rollback` delete the job, the schedule and the
 job's account, and take both grants back; the two custom roles stay, granting nothing.
 One instance per project can use the block.
 

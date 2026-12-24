@@ -70,9 +70,10 @@ case "$*" in
 *secretmanager.googleapis.com*/bwgc-secrets/versions/latest:access*)
 	[ ! -e "$FB/sm-down" ] || exit 22
 	printf '{\n  "name": "x",\n  "payload": {\n    "data": "%s"\n  }\n}\n' "$(printf '# a comment\nSMTP_PASSWORD=s3 cret\nADMIN_TOKEN=t=x' | base64 | tr -d '\n')" ;;
-*compute.googleapis.com/compute/v1/projects/p/global/firewalls*)
-	[ -e "$FB/fw-rules" ] || exit 22
-	printf '{\n  "items": [\n    {\n      "description": "%s"\n    },\n    {\n      "description": ""\n    },\n    {\n      "description": "someone else'"'"'s rule"\n    }\n  ]\n}\n' "$(cat "$FB/fw-rules")" ;;
+*instance/attributes/bwgc-country-rules*) [ -e "$FB/fw-rules" ] && echo "bwgc-block-cn-1 bwgc-block-ru-1 " ;;
+*compute.googleapis.com/compute/v1/projects/p/global/firewalls/bwgc-block-cn-1?fields=description*)
+	printf '{\n  "description": "%s"\n}\n' "$(cat "$FB/fw-rules")" ;;
+*compute.googleapis.com/compute/v1/projects/p/global/firewalls/*) exit 22 ;;
 *metadata*) exit 22 ;;
 *) exit 7 ;;
 esac
@@ -155,7 +156,8 @@ check "it leaves no snapshot behind" '! ls "$MNT/data"/db_*.sqlite3 >/dev/null 2
 check "check.sh succeeds on a new disk" 'run_ check.sh && grep -q "all checks passed" "$T/out" && [ ! -s "$FB/fw" ]'
 check "  with the mail password from Secret Manager as a file, and no other secret" 'grep -qx "SMTP_PASSWORD_FILE=/run/secrets/SMTP_PASSWORD" "$FB/envfile" && called "/run/secrets/SMTP_PASSWORD:ro" && ! grep -q "ADMIN\|s3 cret" "$FB/envfile"'
 echo "bwgc cn ranges=5515 checked=2026-12-20 changed=2026-12-13" > "$FB/fw-rules"
-check "  and it hands the check the status line of each blocked country, read from the firewall rules" 'run_ check.sh && [ "$(cat "$FB/fw")" = "bwgc cn ranges=5515 checked=2026-12-20 changed=2026-12-13" ] && [ -z "$(ls "${BWGC_RUN:?}"/bwgc-fw.* 2>/dev/null)" ]'
+check "  and it hands the check the status line of each blocked country, read from the rules the instance names" 'run_ check.sh && [ "$(cat "$FB/fw")" = "bwgc cn ranges=5515 checked=2026-12-20 changed=2026-12-13
+bwgc ru unreadable" ]'
 rm -f "$FB/fw-rules"
 printf '{\n  "signups_allowed": false,\n  "admin_token": "x"\n}\n' > "$MNT/data/config.json"
 check "the check takes the sign-up setting from the admin page, not the vault's other settings" 'run_ check.sh && [ "$(tail -1 "$FB/envfile")" = SIGNUPS_ALLOWED=false ] && ! grep -q admin_token "$FB/envfile"'

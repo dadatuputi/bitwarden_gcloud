@@ -114,6 +114,7 @@ check() {
 		[ "$w" = bwgc ] || continue
 		v() { printf '%s\n' " $rest" | sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
 		checked=$(v checked); changed=$(v changed)
+		[ -n "$checked" ] || { add "could not read the firewall rule of the country block for $c; if it was deleted, run bwgc.sh countries again"; continue; }
 		ck=$(date -u -d "$checked" +%s 2>/dev/null || echo 0)
 		[ "$(age_days "$ck")" -le 9 ] || add "the address list for $c was last refreshed on ${checked:-an unknown date}: the weekly Cloud Run job has stopped (see its log in the Cloud console, Cloud Run, Jobs)"
 		case "$rest" in *" kept="*) add "the weekly job kept the old firewall rules for $c: ${rest#* kept=}" ;; esac

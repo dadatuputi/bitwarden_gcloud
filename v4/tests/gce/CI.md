@@ -21,8 +21,7 @@ sleep 30   # new accounts take a moment to appear in IAM
 SA=v4-gce-ci@$P.iam.gserviceaccount.com
 for r in compute.instanceAdmin.v1 compute.networkAdmin compute.securityAdmin compute.osAdminLogin \
   iam.securityReviewer monitoring.uptimeCheckConfigEditor monitoring.alertPolicyEditor \
-  monitoring.notificationChannelEditor serviceusage.serviceUsageViewer run.admin cloudscheduler.admin \
-  iam.roleAdmin; do
+  monitoring.notificationChannelEditor serviceusage.serviceUsageViewer run.admin cloudscheduler.admin; do
   gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role "roles/$r" \
     --condition None --format none
 done
@@ -48,7 +47,12 @@ expression: >-
 EOF
 gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role roles/secretmanager.admin \
   --condition-from-file "${TMPDIR:-/tmp}/bwgctest-v4-secrets.yaml" --format none
-# Project roles CI may grant: the two custom roles of the country block, and no other.
+# The country block's two custom roles, made here so that CI may grant them but never change them.
+gcloud iam roles create bwgcCountryBlock --project $P --title "bitwarden_gcloud country block" --stage GA \
+  --permissions compute.firewalls.create,compute.firewalls.delete,compute.firewalls.get,compute.firewalls.list,compute.firewalls.update,compute.networks.updatePolicy,compute.globalOperations.get
+gcloud iam roles create bwgcFirewallReader --project $P --title "bitwarden_gcloud firewall reader" --stage GA \
+  --permissions compute.firewalls.get
+# Project roles CI may grant: those two, and no other.
 cat > "${TMPDIR:-/tmp}/bwgctest-v4-grants.yaml" <<EOF
 title: country block roles only
 expression: >-
@@ -62,9 +66,6 @@ for a in v4-gce-inst v4-gce-cb; do
   gcloud iam service-accounts add-iam-policy-binding $a@$P.iam.gserviceaccount.com \
     --member "serviceAccount:$SA" --role roles/iam.serviceAccountUser
 done
-# The refresh job moves itself to Google's newest image, which means acting as itself.
-gcloud iam service-accounts add-iam-policy-binding v4-gce-cb@$P.iam.gserviceaccount.com \
-  --member "serviceAccount:v4-gce-cb@$P.iam.gserviceaccount.com" --role roles/iam.serviceAccountUser
 gcloud iam workload-identity-pools create github-v4 --location global \
   --display-name "bitwarden_gcloud v4.yml"
 gcloud iam workload-identity-pools providers create-oidc v4 --location global \
@@ -90,9 +91,13 @@ and their objects); the uptime check, its alert policy and mail channel
 `monitoring.notificationChannelEditor`); seeing which APIs
 are on (`serviceusage.serviceUsageViewer`); the weekly country list refresh, a
 Cloud Run job started by Cloud Scheduler (`run.admin`, `cloudscheduler.admin`),
-its two custom roles (`iam.roleAdmin`) and granting those two roles and no
-other (`resourcemanager.projectIamAdmin`, limited by an IAM condition). Every
-role is on `bwgc-e2e` only.
+and granting its two custom roles and no other (`resourcemanager.projectIamAdmin`,
+limited by an IAM condition). Every role is on `bwgc-e2e` only.
+
+CI cannot create or change roles: the two custom roles are made above, and
+`bwgc.sh` leaves a role alone when it already holds the right permissions. So
+the roles CI may grant give nothing beyond what it already holds
+(`compute.securityAdmin` covers both), whoever it grants them to.
 
 CI cannot create, delete or change service accounts, or act as any account but
 `v4-gce-inst` and `v4-gce-cb`: IAM conditions can't limit service-account roles

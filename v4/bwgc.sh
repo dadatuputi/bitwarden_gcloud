@@ -156,7 +156,7 @@ resolve_digest() { # resolve_digest <registry/name:tag> -> registry/name@sha256:
 	url="https://$host/v2/$name/manifests/$tag"
 	hdrs=$(curl -sSI --max-time 30 -H "Accept: $accept" "$url") || return 1
 	auth=
-	if printf '%s' "$hdrs" | head -1 | grep -q ' 401'; then
+	if printf '%s' "$hdrs" | grep -q '^HTTP/[0-9.]* 401'; then
 		chal=$(printf '%s' "$hdrs" | tr -d '\r' | sed -n 's/^[Ww][Ww][Ww]-[Aa]uthenticate: *Bearer *//p')
 		realm=$(printf '%s' "$chal" | sed -n 's/.*realm="\([^"]*\)".*/\1/p')
 		service=$(printf '%s' "$chal" | sed -n 's/.*service="\([^"]*\)".*/\1/p')
@@ -332,69 +332,74 @@ cb_apply() { # cb_apply <codes> <target service account>: changes nothing unless
 cb_job() { # the weekly Cloud Run job's entry point
 	set -eu
 	gc() { gcloud --project "$PROJECT" --quiet "$@"; }
-	rc=0; cb_apply "$CODES" "$TARGET_SA" || rc=$?
-	# Cloud Run keeps the image it was deployed with: take Google's newest for next week.
-	gc run jobs update "$TAG-countries" --region "$REGION" --image "$CB_IMAGE" >/dev/null \
-		|| echo "could not move the job to the newest $CB_IMAGE" >&2
-	return "$rc"
+	cb_apply "$CODES" "$TARGET_SA"
 }
 # --- end of the country block ----------------------------------------------------
 
-CB_IMAGE=${BWGC_CB_IMAGE:-google/cloud-sdk:alpine}
+CB_IMAGE=${BWGC_CB_IMAGE:-registry-1.docker.io/google/cloud-sdk:alpine}
 CB_SCHEDULE=${BWGC_CB_SCHEDULE:-17 3 * * 0}
 cb_names() {
 	CB_JOB=$TAG-countries
 	CB_SA=${BWGC_CB_SA:-$(printf '%s' "$TAG-countries" | cut -c1-30 | sed 's/-*$//')@$PROJECT.iam.gserviceaccount.com}
 }
-ensure_role() { # ensure_role <id> <title> <permissions>
-	st=$(gc iam roles describe "$1" --project "$PROJECT" --format='value(deleted)' 2>/dev/null) || st=missing
-	case "$st" in
+CB_READ=compute.firewalls.get
+CB_WRITE=compute.firewalls.create,compute.firewalls.delete,compute.firewalls.get,compute.firewalls.list,compute.firewalls.update,compute.networks.updatePolicy,compute.globalOperations.get
+ensure_role() { # ensure_role <id> <title> <permissions>: left alone when it already holds exactly those
+	have=$(gc iam roles describe "$1" --project "$PROJECT" --format='value(deleted,includedPermissions.list())' 2>/dev/null) || have=missing
+	want=$(printf '%s' "$3" | tr , '\n' | sort | paste -sd, -)
+	case "$have" in
 	missing) gc iam roles create "$1" --project "$PROJECT" --title "$2" --permissions "$3" --stage GA >/dev/null ;;
-	True) gc iam roles undelete "$1" --project "$PROJECT" >/dev/null
+	*True*) gc iam roles undelete "$1" --project "$PROJECT" >/dev/null
 		gc iam roles update "$1" --project "$PROJECT" --permissions "$3" >/dev/null ;;
-	*) gc iam roles update "$1" --project "$PROJECT" --permissions "$3" >/dev/null ;;
+	*) [ "$(printf '%s' "$have" | tr ',\t' '\n\n' | grep '\.' | sort | paste -sd, -)" = "$want" ] \
+		|| gc iam roles update "$1" --project "$PROJECT" --permissions "$3" >/dev/null ;;
 	esac
 }
-cb_job_ensure() { # cb_job_ensure <codes> <vault service account>
+cb_job_ensure() { # cb_job_ensure <codes> <vault service account> <instance>
 	cb_names
 	for api in run.googleapis.com cloudscheduler.googleapis.com; do
 		gc services list --enabled --format='value(config.name)' | grep -qx "$api" || gc services enable "$api" >/dev/null
 	done
 	[ -n "${BWGC_CB_SA:-}" ] || gc iam service-accounts describe "$CB_SA" >/dev/null 2>&1 \
 		|| gc iam service-accounts create "${CB_SA%%@*}" --display-name "bitwarden_gcloud weekly country list refresh" >/dev/null
-	ensure_role bwgcCountryBlock "bitwarden_gcloud country block" \
-		compute.firewalls.create,compute.firewalls.delete,compute.firewalls.get,compute.firewalls.list,compute.firewalls.update,compute.networks.updatePolicy,compute.globalOperations.get
-	ensure_role bwgcFirewallReader "bitwarden_gcloud firewall reader" compute.firewalls.list
-	grant "let $CB_SA change firewall rules" projects add-iam-policy-binding "$PROJECT" \
-		--member "serviceAccount:$CB_SA" --role "projects/$PROJECT/roles/bwgcCountryBlock" --condition None
-	grant "let $2 read firewall rules" projects add-iam-policy-binding "$PROJECT" \
-		--member "serviceAccount:$2" --role "projects/$PROJECT/roles/bwgcFirewallReader" --condition None
+	ensure_role bwgcCountryBlock "bitwarden_gcloud country block" "$CB_WRITE"
+	ensure_role bwgcFirewallReader "bitwarden_gcloud firewall reader" "$CB_READ"
+	# Only rules named $TAG-block-*: the allow rules and anything else stay out of reach.
+	only="resource.type != 'compute.googleapis.com/Firewall' || resource.name.startsWith('projects/$PROJECT/global/firewalls/$TAG-block-')"
+	grant "let $CB_SA change the block rules" projects add-iam-policy-binding "$PROJECT" \
+		--member "serviceAccount:$CB_SA" --role "projects/$PROJECT/roles/bwgcCountryBlock" \
+		--condition "title=$TAG-block rules only,expression=$only"
+	grant "let $2 read the block rules" projects add-iam-policy-binding "$PROJECT" \
+		--member "serviceAccount:$2" --role "projects/$PROJECT/roles/bwgcFirewallReader" \
+		--condition "title=$TAG-block rules only,expression=$only"
+	case "$CB_IMAGE" in
+	*@sha256:*) digest=$CB_IMAGE ;;
+	*) digest=$(resolve_digest "$CB_IMAGE") || die "could not look up $CB_IMAGE"; digest=${digest#registry-1.docker.io/} ;;
+	esac
 	code=$(sed -n '/^# --- country block ---/,/^# --- end of the country block ---/p' "$0" | base64 | tr -d '\n')
-	gc run jobs deploy "$CB_JOB" --region "$REGION" --image "$CB_IMAGE" --service-account "$CB_SA" \
+	gc run jobs deploy "$CB_JOB" --region "$REGION" --image "$digest" --service-account "$CB_SA" \
 		--cpu 1 --memory 512Mi --max-retries 1 --task-timeout 15m --command sh \
 		--args '-c,echo "$CB_CODE" | base64 -d > /tmp/cb.sh && . /tmp/cb.sh && cb_job' \
-		--set-env-vars "CB_CODE=$code,PROJECT=$PROJECT,REGION=$REGION,TAG=$TAG,CODES=$1,TARGET_SA=$2,BWGC_CB_URL=$CB_URL,CB_IMAGE=$CB_IMAGE" >/dev/null
-	# It starts itself on schedule and moves itself to Google's newest image; nothing else.
-	for r in run.invoker run.developer; do
-		grant "let $CB_SA run and update $CB_JOB" run jobs add-iam-policy-binding "$CB_JOB" --region "$REGION" \
-			--member "serviceAccount:$CB_SA" --role "roles/$r"
-	done
-	[ -n "${BWGC_CB_SA:-}" ] || grant "let $CB_SA act as itself" iam service-accounts add-iam-policy-binding "$CB_SA" \
-		--member "serviceAccount:$CB_SA" --role roles/iam.serviceAccountUser
+		--set-env-vars "CB_CODE=$code,PROJECT=$PROJECT,TAG=$TAG,CODES=$1,TARGET_SA=$2,BWGC_CB_URL=$CB_URL" >/dev/null
+	grant "let $CB_SA start $CB_JOB" run jobs add-iam-policy-binding "$CB_JOB" --region "$REGION" \
+		--member "serviceAccount:$CB_SA" --role roles/run.invoker
 	verb=create; gc scheduler jobs describe "$CB_JOB" --location "$REGION" >/dev/null 2>&1 && verb=update
 	gc scheduler jobs "$verb" http "$CB_JOB" --location "$REGION" --schedule "$CB_SCHEDULE" --time-zone Etc/UTC \
 		--uri "https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$CB_JOB:run" --http-method POST \
 		--oauth-service-account-email "$CB_SA" >/dev/null
-	echo "the Cloud Run job $CB_JOB refreshes the lists every week ($CB_SCHEDULE UTC), as $CB_SA"
+	gc compute instances add-metadata "$3" --zone "$ZONE" \
+		--metadata "bwgc-country-rules=$(for c in $1; do printf '%s ' "$TAG-block-$c-1"; done)" >/dev/null
+	echo "the Cloud Run job $CB_JOB refreshes the lists every week ($CB_SCHEDULE UTC), as $CB_SA, with $digest"
 }
-cb_job_remove() { # cb_job_remove <vault service account>
+cb_job_remove() { # cb_job_remove <vault service account> <instance>
 	cb_names
 	gc scheduler jobs delete "$CB_JOB" --location "$REGION" >/dev/null 2>&1 && echo "deleted the schedule $CB_JOB" || true
 	gc run jobs delete "$CB_JOB" --region "$REGION" >/dev/null 2>&1 && echo "deleted the Cloud Run job $CB_JOB" || true
 	gc projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:$CB_SA" \
-		--role "projects/$PROJECT/roles/bwgcCountryBlock" --condition None >/dev/null 2>&1 || true
+		--role "projects/$PROJECT/roles/bwgcCountryBlock" --all >/dev/null 2>&1 || true
 	[ -z "${1:-}" ] || gc projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:$1" \
-		--role "projects/$PROJECT/roles/bwgcFirewallReader" --condition None >/dev/null 2>&1 || true
+		--role "projects/$PROJECT/roles/bwgcFirewallReader" --all >/dev/null 2>&1 || true
+	[ -z "${2:-}" ] || gc compute instances remove-metadata "$2" --zone "$ZONE" --keys bwgc-country-rules >/dev/null 2>&1 || true
 	[ -n "${BWGC_CB_SA:-}" ] || { gc iam service-accounts delete "$CB_SA" >/dev/null 2>&1 && echo "deleted service account $CB_SA"; } || true
 }
 country_firewall() { # country_firewall <instance> <cn,au | off>
@@ -409,11 +414,11 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 	[ -z "$other" ] || die "the country block serves one instance per project, and $other has it: run 'countries off' for that instance first"
 	cb_apply "$codes" "$sa" || die "the firewall rules were not all written (above)"
 	if [ -z "$codes" ]; then
-		cb_job_remove "$sa"
+		cb_job_remove "$sa" "$1"
 		echo "the firewall blocks no countries"
 		return 0
 	fi
-	cb_job_ensure "$codes" "$sa"
+	cb_job_ensure "$codes" "$sa" "$1"
 	echo "running $CB_JOB once to check it works..."
 	gc run jobs execute "$CB_JOB" --region "$REGION" --wait >/dev/null \
 		|| echo "WARNING: $CB_JOB failed; its log: gcloud logging read 'resource.labels.job_name=$CB_JOB' --limit 20" >&2
@@ -851,7 +856,7 @@ cmd_rollback() {
 		gc compute firewall-rules delete "$r" >/dev/null && echo "deleted firewall rule $r" \
 			|| echo "WARNING: could not delete firewall rule $r" >&2
 	done
-	cb_job_remove "$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(serviceAccounts[0].email)' 2>/dev/null || true)"
+	cb_job_remove "$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(serviceAccounts[0].email)' 2>/dev/null || true)" "$INSTANCE"
 	echo "$TO_INSTANCE serves the vault again on v3. $INSTANCE is stopped."
 }
 

@@ -117,6 +117,8 @@ check "  and about what an older host hands it" '[ "$out" = "bwgc check: all goo
 out=$(fwcheck "bwgc cn ranges=5515 checked=$(d 2) changed=$(d 2)
 bwgc ru ranges=8710 checked=$(d 2) changed=$(d 40)")
 check "check reports a list that changed this week, and only that one, without calling it a problem" 'printf "%s\n" "$out" | sed -n 1p | grep -qx "bwgc check: all good" && printf "%s" "$out" | grep -q "the address list for cn changed on $(d 2); the firewall now drops HTTPS from its 5515 ranges" && ! printf "%s" "$out" | grep -q "list for ru"'
+out=$(fwcheck "bwgc ru unreadable")
+check "check flags a block rule it cannot read" 'printf "%s" "$out" | grep -q "could not read the firewall rule of the country block for ru"'
 out=$(fwcheck "bwgc cn ranges=5515 checked=$(d 12) changed=$(d 40)")
 check "check flags a weekly job that has stopped" 'printf "%s" "$out" | grep -q "the address list for cn was last refreshed on $(d 12): the weekly Cloud Run job has stopped"'
 out=$(fwcheck "bwgc cn ranges=5515 checked=$(d 1) changed=$(d 40) kept=$(d 1) the list for cn holds 0.0.0.0/1, wider than /8")

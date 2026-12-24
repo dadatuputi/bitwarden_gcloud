@@ -128,13 +128,17 @@ token() { # sets tok and proj: the vault account's access token and its project
 	proj=$(metadata project/project-id) || proj=
 }
 # The status line on each blocked country's first firewall rule, written by
-# bwgc.sh countries and the weekly Cloud Run job.
+# bwgc.sh countries and the weekly Cloud Run job; bwgc.sh names the rules in
+# the instance's metadata.
 country_status() {
+	names=$(metadata instance/attributes/bwgc-country-rules) || return 0
 	token
-	[ -n "$tok" ] && [ -n "$proj" ] || return 0
-	curl -sf --max-time 20 -H "Authorization: Bearer $tok" \
-		"https://compute.googleapis.com/compute/v1/projects/$proj/global/firewalls?fields=items(description)" \
-		| sed -n 's/.*"description": *"\(bwgc [a-z][a-z] [^"]*\)".*/\1/p' || true
+	for r in $names; do
+		c=${r%-1}; c=${c##*-}
+		curl -sf --max-time 20 -H "Authorization: Bearer $tok" \
+			"https://compute.googleapis.com/compute/v1/projects/$proj/global/firewalls/$r?fields=description" \
+			| sed -n 's/.*"description": *"\(bwgc [a-z][a-z] [^"]*\)".*/\1/p' | grep . || echo "bwgc $c unreadable"
+	done
 }
 rm_secrets() { for d; do [ ! -d "$d" ] || chmod -R u+w "$d"; rm -rf "$d"; done; }
 fetch_secrets() {
