@@ -18,8 +18,10 @@ The script shows what it will create and asks before it starts:
 - a firewall rule for ports 80 and 443, and SSH from Identity-Aware Proxy only
 - a static address, a 15 GB data disk and an e2-micro on the newest Container-Optimized OS LTS
 - a Cloud Monitoring uptime check on `https://DOMAIN/alive` that mails `--alert-email` (by
-  default your `--email`) when the vault stops answering. It alerts until your DNS record points
-  at the vault. Uptime checks and their alerts are free at this size
+  default your `--email`) when the vault stops answering or its certificate is not valid. It is
+  set up once `https://DOMAIN` reaches the vault; if your DNS record isn't there yet, `install`
+  prints the `bwgc.sh status --instance NAME --alert-email ADDR` line that sets it up later.
+  Uptime checks and their alerts are free at this size
 
 When it finishes it prints the address. Point an A record for your domain at it; Caddy
 gets a Let's Encrypt certificate as soon as the name resolves.

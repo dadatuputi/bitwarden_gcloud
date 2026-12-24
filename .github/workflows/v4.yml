@@ -33,9 +33,13 @@ on:
 permissions:
   contents: read
 
+# A newer push or pull request replaces an older test run; a dispatched
+# Google Cloud test, a run that publishes (master, tags, weekly) is never cut off.
 concurrency:
-  group: v4-${{ github.ref }}
-  cancel-in-progress: true
+  group: v4-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: >-
+    ${{ (github.event_name == 'push' || github.event_name == 'pull_request') &&
+    github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   test:
@@ -269,8 +273,8 @@ jobs:
         run: |
           set -eu
           # Signed and checked by digest before any tag installs follow points at it.
-          docker tag bwgc-v4:release "$REPO:build-$GITHUB_RUN_ID"
-          docker push -q "$REPO:build-$GITHUB_RUN_ID" >/dev/null
+          docker tag bwgc-v4:release "$REPO:4-candidate"
+          docker push -q "$REPO:4-candidate" >/dev/null
           ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' bwgc-v4:release | grep -m1 "^$REPO@sha256:")
           cosign sign --yes "$ref"
           cosign verify --certificate-identity-regexp "$SIGNER" \

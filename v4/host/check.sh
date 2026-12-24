@@ -12,6 +12,9 @@ read_state() { cat "$STATE/$1" 2>/dev/null || true; }
 # The check gets the mail settings and the sign-up setting, not the vault's other secrets.
 mailenv=$(mktemp "${BWGC_RUN:-/run}/bwgc-check.XXXXXX")
 grep -E '^(SMTP_[A-Z_]+|ALERT_EMAIL|SIGNUPS_ALLOWED)=' "$MOUNT/vaultwarden.env" > "$mailenv" || true
+# Settings saved in the admin page win over the env file.
+s=$(tr -d ' \n' < "$DATA/config.json" 2>/dev/null | sed -n 's/.*"signups_allowed":\(true\|false\).*/\1/p')
+[ -z "$s" ] || echo "SIGNUPS_ALLOWED=$s" >> "$mailenv"
 
 rc=0
 out=$(job --network bwgc --memory 64m --tmpfs /tmp --env-file "$mailenv" \

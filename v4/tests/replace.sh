@@ -45,7 +45,7 @@ case "$1 $2 $3" in
 	*labels*) echo "bwgctest=1" ;;
 	*status*) cat "$I/$n/status" ;;
 	*bwgc-settings*) cat "$I/$n/settings" 2>/dev/null || true ;;
-	*serviceAccounts*) echo "sa@p.iam.gserviceaccount.com" ;;
+	*serviceAccounts*) cat "$I/$n/sa" 2>/dev/null || echo "sa@p.iam.gserviceaccount.com" ;;
 	esac ;;
 "compute instances stop") failing "stop $4" && exit 1; echo TERMINATED > "$I/$4/status" ;;
 "compute instances start") failing "start $4" && exit 1; echo RUNNING > "$I/$4/status" ;;
@@ -107,19 +107,26 @@ case "$1 $2 $3" in
 	*) echo "fake gcloud: unknown command for $n: $c" >&2; exit 1 ;;
 	esac ;;
 "compute firewall-rules describe") exit 0 ;;
-"compute network-firewall-policies describe") [ -e "$G/pol/$4" ] ;;
-"compute network-firewall-policies create") [ ! -e "$G/fw-broken" ] || exit 1; mkdir -p "$G/pol"; : > "$G/pol/$4" ;;
+"compute network-firewall-policies describe") [ -e "$G/pol/$4" ] && cat "$G/pol/$4" ;;
+"compute network-firewall-policies create") [ ! -e "$G/fw-broken" ] || exit 1; mkdir -p "$G/pol"; arg --description "$@" > "$G/pol/$4" ;;
+"compute network-firewall-policies delete") rm -f "$G/pol/$4" ;;
 "compute network-firewall-policies associations")
 	p=$(arg --firewall-policy "$@")
-	case "$4" in list) cat "$G/pol/$p.assoc" 2>/dev/null || true ;; create) echo "https://x/global/networks/$(arg --network "$@")" >> "$G/pol/$p.assoc" ;; esac ;;
+	case "$4" in
+	list) case "$(arg --format "$@")" in *name*) [ -s "$G/pol/$p.assoc" ] && echo "$p-default" || true ;; *) cat "$G/pol/$p.assoc" 2>/dev/null || true ;; esac ;;
+	create) echo "https://x/global/networks/$(arg --network "$@")" >> "$G/pol/$p.assoc" ;;
+	delete) rm -f "$G/pol/$p.assoc" ;;
+	esac ;;
+"compute networks describe") cat "$G/order-$4" 2>/dev/null || echo AFTER_CLASSIC_FIREWALL ;;
 "compute networks update") arg --network-firewall-policy-enforcement-order "$@" > "$G/order-$4" ;;
 "compute network-firewall-policies rules")
 	p=$(arg --firewall-policy "$@"); r=$G/pol/$p.rule-$5
 	case "$4" in
-	describe) [ -e "$r" ] || exit 1; [ -z "$(arg --format "$@")" ] || sed -n 's/^codes //p' "$r" ;;
+	describe) [ -e "$r" ] || exit 1
+		case "$(arg --format "$@")" in "") ;; *targetServiceAccounts*) sed -n 's/^head .* //p' "$r" ;; *) sed -n 's/^codes //p' "$r" ;; esac ;;
 	create) [ ! -e "$r" ] || exit 1
 		printf 'head %s %s %s %s\ncodes %s\n' "$(arg --direction "$@")" "$(arg --action "$@")" "$(arg --layer4-configs "$@")" "$(arg --target-service-accounts "$@")" "$(arg --src-region-codes "$@")" > "$r" ;;
-	update) [ -e "$r" ] || exit 1; sed -i "s/^codes .*/codes $(arg --src-region-codes "$@")/" "$r" ;;
+	update) [ -e "$r" ] || exit 1; sed -i "s/^codes .*/codes $(arg --src-region-codes "$@")/; s/^\(head .*\) [^ ]*\$/\1 $(arg --target-service-accounts "$@")/" "$r" ;;
 	delete) rm -f "$r" ;;
 	esac ;;
 "iam service-accounts describe"|"storage buckets describe") exit 0 ;;
@@ -229,7 +236,12 @@ check "countries with no list shows them" 'run countries --instance v4 $COMMON &
 # shellcheck disable=SC2086
 check "a code that is not two letters changes nothing" '! run countries --instance v4 $COMMON cn,xyz && [ "$(sed -n 2p "$R")" = "codes CN,RU" ]'
 # shellcheck disable=SC2086
-check "countries off removes the rule" 'run countries --instance v4 $COMMON off && [ ! -e "$R" ]'
+check "the block serves one service account: another instance's is refused" 'inst v4b RUNNING d2 203.0.113.8 "bwgc" && echo "TAG='"'bwgc'"'" > "$G/i/v4b/settings" && echo other@p.iam.gserviceaccount.com > "$G/i/v4b/sa" && ! run countries --instance v4b $COMMON cn && grep -q "one per project" "$T/out" && [ "$(sed -n 2p "$R")" = "codes CN,RU" ]'
+# shellcheck disable=SC2086
+check "countries off removes the rule, the policy and its association" 'run countries --instance v4 $COMMON off && [ ! -e "$R" ] && [ ! -e "$G/pol/bwgc-countries" ] && [ ! -e "$G/pol/bwgc-countries.assoc" ]'
+check "  and puts the network's rule order back" '[ "$(cat "$G/order-default")" = AFTER_CLASSIC_FIREWALL ]'
+# shellcheck disable=SC2086
+check "then another instance may use it" 'run countries --instance v4b $COMMON cn && grep -q other@ "$R"'
 
 world fwmig
 echo "CN AU" > "$G/v3-countries"

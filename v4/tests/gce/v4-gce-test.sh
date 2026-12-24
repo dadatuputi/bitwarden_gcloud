@@ -295,6 +295,7 @@ fresh() {
 		else
 			fail "Let's Encrypt staging certificate (got: $(issuer_of "$DOMAIN" "$IP"))"
 		fi
+		must "bwgc.sh status sets up the outage alert once the name answers" B status --instance "$I" --alert-email "$ACME_EMAIL"
 		expect "$(g monitoring uptime list-configs --filter="displayName~$I" --format='value(httpCheck.path)')" /alive "an uptime check on /alive"
 		expect_in "$(g monitoring policies list --filter="displayName~$I" --format='value(displayName)')" "is down" "an alert policy for it"
 	fi
@@ -435,6 +436,8 @@ EOF
 	if wait_for "HTTPS from here to be dropped" 180 blocked4 "$IP"; then pass "HTTPS from a blocked country gets no answer"; else fail "HTTPS from a blocked country gets no answer"; fi
 	expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "port 80 still answers, for Let's Encrypt"
 	must "bwgc.sh countries off" B countries --instance "$I" off
+	expect "$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)')" "$ORDER0" "  which puts the network's rule order back"
+	if g compute network-firewall-policies describe "$P-countries" --global >/dev/null 2>&1; then fail "  and removes the policy"; else pass "  and removes the policy"; fi
 	must "served again with no country blocked" wait_for "the vault" 180 alive4 "$IP"
 }
 

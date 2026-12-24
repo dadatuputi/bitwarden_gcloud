@@ -6,7 +6,7 @@
 #   bwgc.sh rollback   --instance NEW --to OLD  back to the v3 instance
 #   bwgc.sh restore    --instance NAME --from gs://BUCKET/OBJECT | FILE
 #   bwgc.sh upgrade-os --instance NAME         newest COS, newest host config
-#   bwgc.sh status     --instance NAME
+#   bwgc.sh status     --instance NAME [--alert-email ADDR]   (ADDR: set up the outage alert)
 #   bwgc.sh env        --instance NAME [--bwgc] show | set KEY=VALUE... | unset KEY...
 #   bwgc.sh countries  --instance NAME [cn,au | off]   drop HTTPS from these countries
 #   bwgc.sh print-cloud-config [install options]
@@ -251,6 +251,9 @@ ensure_firewall() {
 # A rule in a network firewall policy drops HTTPS from the listed countries at
 # Google's edge, so the instance never answers them. Google keeps the country
 # address lists. Port 80 stays open for Let's Encrypt.
+# One rule per project, on the instance's service account: installs that share
+# an account share the block. Turning it on makes the network check firewall
+# policies before its VPC rules; off puts the order back and removes the policy.
 country_firewall() { # country_firewall <instance> <cn,au | off>
 	codes=$(printf '%s' "$2" | tr 'a-z \t' 'A-Z,,' | tr -s , | sed 's/^,//; s/,$//')
 	[ "$codes" != OFF ] || codes=
@@ -262,28 +265,49 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 	net=$(gc compute instances describe "$1" --zone "$ZONE" --format='value(networkInterfaces[0].network.basename())')
 	pol=$TAG-countries
 	fp="--firewall-policy $pol --global-firewall-policy"
+	if gc compute network-firewall-policies describe "$pol" --global >/dev/null 2>&1; then
+		# shellcheck disable=SC2086
+		other=$(gc compute network-firewall-policies rules describe 900 $fp --format='value(targetServiceAccounts[0])' 2>/dev/null || true)
+		[ -z "$other" ] || [ "$other" = "$sa" ] \
+			|| die "the country block already serves $other; one per project: turn it off there first"
+		order0=$(gc compute network-firewall-policies describe "$pol" --global --format='value(description)' | sed -n 's/.*order before: \([A-Z_]*\).*/\1/p')
+	elif [ -n "$codes" ]; then
+		order0=$(gc compute networks describe "$net" --format='value(networkFirewallPolicyEnforcementOrder)')
+		gc compute network-firewall-policies create "$pol" --global \
+			--description "bwgc: drop HTTPS from blocked countries; order before: ${order0:-AFTER_CLASSIC_FIREWALL}" >/dev/null
+	else
+		echo "the firewall blocks no countries"; return 0
+	fi
 	if [ -z "$codes" ]; then
 		# shellcheck disable=SC2086
 		if gc compute network-firewall-policies rules describe 900 $fp >/dev/null 2>&1; then
 			gc compute network-firewall-policies rules delete 900 $fp >/dev/null
 		fi
-		echo "the firewall blocks no countries"
+		# shellcheck disable=SC2086
+		for a in $(gc compute network-firewall-policies associations list $fp --format='value(name)' 2>/dev/null); do
+			# shellcheck disable=SC2086
+			gc compute network-firewall-policies associations delete --name "$a" $fp >/dev/null
+		done
+		if [ -n "$order0" ] && [ "$(gc compute networks describe "$net" --format='value(networkFirewallPolicyEnforcementOrder)')" != "$order0" ]; then
+			gc compute networks update "$net" --network-firewall-policy-enforcement-order "$order0" >/dev/null
+		fi
+		gc compute network-firewall-policies delete "$pol" --global >/dev/null
+		echo "the firewall blocks no countries; network $net checks its rules in the order it had before"
 		return 0
 	fi
-	if ! gc compute network-firewall-policies describe "$pol" --global >/dev/null 2>&1; then
-		gc compute network-firewall-policies create "$pol" --global \
-			--description "bwgc: drop HTTPS from blocked countries" >/dev/null
-	fi
-	if ! gc compute network-firewall-policies associations list --firewall-policy "$pol" --global-firewall-policy \
+	# shellcheck disable=SC2086
+	if ! gc compute network-firewall-policies associations list $fp \
 		--format='value(attachmentTarget)' 2>/dev/null | grep -q "/networks/$net\$"; then
-		gc compute network-firewall-policies associations create --firewall-policy "$pol" --global-firewall-policy \
-			--network "$net" --name "$pol-$net" >/dev/null
+		gc compute network-firewall-policies associations create $fp --network "$net" --name "$pol-$net" >/dev/null
 	fi
-	# Policies are checked before the VPC rules, so the allow rule on 443 does not win first.
-	gc compute networks update "$net" --network-firewall-policy-enforcement-order BEFORE_CLASSIC_FIREWALL >/dev/null
+	if [ "$(gc compute networks describe "$net" --format='value(networkFirewallPolicyEnforcementOrder)')" != BEFORE_CLASSIC_FIREWALL ]; then
+		echo "network $net now checks firewall policies before its VPC rules, for every instance on it; off puts it back"
+		gc compute networks update "$net" --network-firewall-policy-enforcement-order BEFORE_CLASSIC_FIREWALL >/dev/null
+	fi
 	# shellcheck disable=SC2086
 	if gc compute network-firewall-policies rules describe 900 $fp >/dev/null 2>&1; then
-		gc compute network-firewall-policies rules update 900 $fp --src-region-codes "$codes" >/dev/null
+		gc compute network-firewall-policies rules update 900 $fp --src-region-codes "$codes" \
+			--target-service-accounts "$sa" >/dev/null
 	else
 		gc compute network-firewall-policies rules create 900 $fp --direction INGRESS --action deny \
 			--layer4-configs tcp:443 --src-region-codes "$codes" --target-service-accounts "$sa" >/dev/null
@@ -295,13 +319,19 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 # and mails ALERT_TO when it fails: the outage alert the instance can't send.
 ensure_uptime() { # ensure_uptime <instance>
 	[ -n "$ALERT_TO" ] || { echo "no --alert-email: no outage alert set up"; return 0; }
+	# Set up only once the name reaches the vault, or every new install gets an alert.
+	if [ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 "https://$DOMAIN/alive" 2>/dev/null)" != 200 ]; then
+		echo "https://$DOMAIN/alive does not answer yet. Once your DNS record points at the vault, set up the"
+		echo "outage alert with: bwgc.sh status --instance $1 --alert-email $ALERT_TO"
+		return 0
+	fi
 	gc services list --enabled --format='value(config.name)' | grep -qx monitoring.googleapis.com \
 		|| gc services enable monitoring.googleapis.com >/dev/null
 	name="bwgc $1 ($DOMAIN)"
 	id=$(gc monitoring uptime list-configs --filter="displayName=\"$name\"" --format='value(name)' | head -1)
 	if [ -z "$id" ]; then
 		id=$(gc monitoring uptime create "$name" --resource-type=uptime-url \
-			--resource-labels="host=$DOMAIN,project_id=$PROJECT" --protocol=https --path=/alive \
+			--resource-labels="host=$DOMAIN,project_id=$PROJECT" --protocol=https --path=/alive --validate-ssl=true \
 			--period=15 --regions=usa-iowa,usa-oregon,usa-virginia --format='value(name)')
 	fi
 	[ -n "$id" ] || return 1
@@ -321,7 +351,7 @@ ensure_uptime() { # ensure_uptime <instance>
 EOF
 )" >/dev/null
 	fi
-	echo "Google checks https://$DOMAIN/alive every 15 minutes and mails $ALERT_TO when it fails"
+	echo "Google checks https://$DOMAIN/alive and its certificate every 15 minutes and mails $ALERT_TO when either fails"
 }
 
 ensure_address() { # ensure_address <name> -> sets ADDRESS
@@ -778,6 +808,10 @@ cmd_upgrade_os() {
 cmd_status() {
 	need_zone
 	[ -n "$INSTANCE" ] || die "pass --instance"
+	if [ -n "$ALERT_TO" ]; then
+		load_settings "$INSTANCE"
+		ensure_uptime "$INSTANCE" || echo "WARNING: the outage alert could not be set up" >&2
+	fi
 	vm "$INSTANCE" 'sudo sh -c ". /var/lib/bwgc/lib.sh
 echo \"units:   \$(systemctl is-active vaultwarden bwgc bwgc-firewall | tr \"\\n\" \" \")\"
 echo \"images:  \$(digest_of vaultwarden)\"; echo \"         \$(digest_of bwgc)\"

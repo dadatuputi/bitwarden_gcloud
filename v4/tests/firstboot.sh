@@ -38,6 +38,7 @@ network)
 	create) mkdir "$FB/net" 2>/dev/null || { echo "network with name bwgc already exists" >&2; exit 1; } ;;
 	esac ;;
 pull) [ ! -e "$FB/pull-fails" ] ;;
+inspect) if [ -e "$FB/vw-down" ]; then echo false; else echo true; fi ;;
 image) cat "$FB/tag-$(printf '%s' "$3" | tr '/:' '__')" ;;
 exec)
 	case "$*" in
@@ -47,7 +48,7 @@ exec)
 run)
 	shift; cmd=
 	while [ $# -gt 0 ]; do
-		case "$1" in *@sha256:*) shift; cmd="$*"; break ;; esac
+		case "$1" in *@sha256:*) shift; cmd="$*"; break ;; --env-file) cat "$2" > "$FB/envfile" ;; esac
 		shift
 	done
 	case "$cmd" in
@@ -127,6 +128,9 @@ check "backup.sh succeeds on the first day" 'run_ backup.sh'
 check "it stamps last-backup-ok" '[ -n "$(st last-backup-ok)" ] && [ -s "$MNT/backups/bwgc-20261224.tar.gz" ]'
 check "it leaves no snapshot behind" '! ls "$MNT/data"/db_*.sqlite3 >/dev/null 2>&1'
 check "check.sh succeeds on a new disk" 'run_ check.sh && grep -q "all checks passed" "$T/out"'
+printf '{\n  "signups_allowed": false,\n  "admin_token": "x"\n}\n' > "$MNT/data/config.json"
+check "the check takes the sign-up setting from the admin page, not the vault's other settings" 'run_ check.sh && [ "$(tail -1 "$FB/envfile")" = SIGNUPS_ALLOWED=false ] && ! grep -q admin_token "$FB/envfile"'
+rm -f "$MNT/data/config.json"
 
 # --- updates -----------------------------------------------------------------------
 tag "$R:4" "$B2"
@@ -154,6 +158,19 @@ check "an unhealthy new vaultwarden is reverted" '! run_ update.sh && [ "$(st va
 check "  with the database from before it put back, the replaced one kept aside" '[ "$(cat "$MNT/data/db.sqlite3")" = "db on v2" ] && [ "$(cat "$MNT"/state/failed-update-*/db.sqlite3)" = "db on v2" ] && [ ! -e "$MNT/state/vaultwarden.updating" ]'
 check "  and a bwgc rejection is still remembered" '[ "$(st bwgc.rejected)" = "$B1" ]'
 echo ok > "$FB/health"
+rm -f "$MNT/state/vaultwarden.rejected"
+
+touch "$FB/vw-down" "$FB/backup-fails"; : > "$FB/calls"
+check "a Vaultwarden that is down is updated without a live backup" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V3" ] && ! called "vaultwarden backup" && grep -q "not running" "$T/out"'
+rm -f "$FB/vw-down" "$FB/backup-fails"
+printf '%s\n' "$V3" > "$MNT/state/vaultwarden.digest"; tag "$VR:latest-alpine" "$V3"
+printf '%s\n' "$V2" > "$MNT/state/bwgc.updating"
+check "updates are not marked working while an update is unfinished" '! run_ update.sh && grep -q "did not finish" "$T/out"'
+rm -f "$MNT/state/bwgc.updating"
+printf '%s\n' "$V2" > "$MNT/state/vaultwarden.digest"; tag "$VR:latest-alpine" "$V2"
+mkdir -p "$MNT/state/failed-update-old"; touch -d '40 days ago' "$MNT/state/failed-update-old"
+run_ update.sh || true
+check "old failed-update copies are pruned" '[ ! -e "$MNT/state/failed-update-old" ] && ls -d "$MNT"/state/failed-update-* >/dev/null'
 
 mkdir -p "$MNT/state/precopy"; echo "db before the cut" > "$MNT/state/precopy/db.sqlite3"
 echo "db half migrated" > "$MNT/data/db.sqlite3"

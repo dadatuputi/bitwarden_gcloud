@@ -67,4 +67,9 @@ Google's firewall drops HTTPS from those countries before it reaches the instanc
 there get no reply and cause no billed outbound traffic. Google keeps the address lists current.
 It costs about $0.018 per GB of traffic the rule checks, a few cents a month for a household.
 The rule lives in a firewall policy that is checked before the network's ordinary firewall
-rules, so an older rule that allows port 443 cannot let blocked countries through.
+rules, so an older rule that allows port 443 cannot let blocked countries through. Turning it on
+sets that order for the whole network (every instance on it, so any other firewall policy you have
+on it wins over its ordinary rules too); `off` removes the policy and puts the order back.
+
+There is one block per project, for the instance's service account. Installs that share an
+account share the block; for another account, turn it off on the first one.
