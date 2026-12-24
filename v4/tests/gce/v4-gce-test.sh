@@ -365,7 +365,7 @@ printf '\nBACKUP=local\nSIGNUPS_ALLOWED=true\nSMTP_HOST=smtp.example.com\n' >> .
 	E3=c-$ID@example.test
 	r=$(printf '%s\n' "$REGISTER" | on3 "$V3" "docker exec -i backup sh -s $E3 634567 http://bitwarden:80")
 	expect "$r" 200 "v3 account registered"
-	on3 "$V3" "sudo sh -c 'mkdir -p ~/bitwarden_gcloud/bitwarden/attachments/v4test; echo $ID > ~/bitwarden_gcloud/bitwarden/attachments/v4test/marker'" >/dev/null
+	on3 "$V3" "d=\$HOME/bitwarden_gcloud/bitwarden/attachments/v4test; sudo mkdir -p \$d && echo $ID | sudo tee \$d/marker" >/dev/null
 
 	say "v3 onto a data disk (utilities/migrate-to-data-disk.sh)"
 	must "migrate-to-data-disk.sh" sh -c "cd '$WORK' && '$ROOT/utilities/migrate-to-data-disk.sh' --instance '$V3' --zone '$ZONE' --disk-name '$D3' --yes >'$WORK/m2dd.log' 2>&1" \
