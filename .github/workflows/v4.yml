@@ -186,7 +186,7 @@ jobs:
           set -eu
           printf '%s' "$IMAGES" | base64 -d > "$RUNNER_TEMP/images.env"
           set -- --project bwgc-e2e --zone us-east1-b --account "$SA" --images "$RUNNER_TEMP/images.env" \
-            --instance-sa "v4-gce-inst@bwgc-e2e.iam.gserviceaccount.com"
+            --instance-sa "v4-gce-inst@bwgc-e2e.iam.gserviceaccount.com" --countries-sa "v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com"
           [ "$SCENARIO" = both ] || set -- "$@" --only "$SCENARIO"
           [ -z "$ACME" ] || set -- "$@" --acme "$ACME" --acme-email "e2e@north.men"
           v4/tests/gce/v4-gce-test.sh "$@"

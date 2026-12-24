@@ -13,14 +13,16 @@ P=bwgc-e2e
 export CLOUDSDK_CORE_PROJECT=$P   # this shell only; the default project is unchanged
 gcloud services enable compute.googleapis.com iap.googleapis.com oslogin.googleapis.com \
   storage.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com \
-  monitoring.googleapis.com secretmanager.googleapis.com
+  monitoring.googleapis.com secretmanager.googleapis.com run.googleapis.com cloudscheduler.googleapis.com
 gcloud iam service-accounts create v4-gce-ci --display-name "v4 Google Cloud test (GitHub Actions)"
 gcloud iam service-accounts create v4-gce-inst --display-name "v4 Google Cloud test instances (no project roles)"
+gcloud iam service-accounts create v4-gce-cb --display-name "v4 Google Cloud test country list refresh"
 sleep 30   # new accounts take a moment to appear in IAM
 SA=v4-gce-ci@$P.iam.gserviceaccount.com
 for r in compute.instanceAdmin.v1 compute.networkAdmin compute.securityAdmin compute.osAdminLogin \
   iam.securityReviewer monitoring.uptimeCheckConfigEditor monitoring.alertPolicyEditor \
-  monitoring.notificationChannelEditor serviceusage.serviceUsageViewer; do
+  monitoring.notificationChannelEditor serviceusage.serviceUsageViewer run.admin cloudscheduler.admin \
+  iam.roleAdmin; do
   gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role "roles/$r" \
     --condition None --format none
 done
@@ -46,9 +48,23 @@ expression: >-
 EOF
 gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role roles/secretmanager.admin \
   --condition-from-file "${TMPDIR:-/tmp}/bwgctest-v4-secrets.yaml" --format none
-# The account the test instances run as. CI may attach it, and nothing else.
-gcloud iam service-accounts add-iam-policy-binding v4-gce-inst@$P.iam.gserviceaccount.com \
-  --member "serviceAccount:$SA" --role roles/iam.serviceAccountUser
+# Project roles CI may grant: the two custom roles of the country block, and no other.
+cat > "${TMPDIR:-/tmp}/bwgctest-v4-grants.yaml" <<EOF
+title: country block roles only
+expression: >-
+  api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', [])
+  .hasOnly(['projects/$P/roles/bwgcCountryBlock', 'projects/$P/roles/bwgcFirewallReader'])
+EOF
+gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role roles/resourcemanager.projectIamAdmin \
+  --condition-from-file "${TMPDIR:-/tmp}/bwgctest-v4-grants.yaml" --format none
+# The accounts the test instances and the refresh job run as. CI may use these, and no other.
+for a in v4-gce-inst v4-gce-cb; do
+  gcloud iam service-accounts add-iam-policy-binding $a@$P.iam.gserviceaccount.com \
+    --member "serviceAccount:$SA" --role roles/iam.serviceAccountUser
+done
+# The refresh job moves itself to Google's newest image, which means acting as itself.
+gcloud iam service-accounts add-iam-policy-binding v4-gce-cb@$P.iam.gserviceaccount.com \
+  --member "serviceAccount:v4-gce-cb@$P.iam.gserviceaccount.com" --role roles/iam.serviceAccountUser
 gcloud iam workload-identity-pools create github-v4 --location global \
   --display-name "bitwarden_gcloud v4.yml"
 gcloud iam workload-identity-pools providers create-oidc v4 --location global \
@@ -72,12 +88,16 @@ account has no project roles (`iam.securityReviewer`); the backup bucket
 and their objects); the uptime check, its alert policy and mail channel
 (`monitoring.uptimeCheckConfigEditor`, `monitoring.alertPolicyEditor`,
 `monitoring.notificationChannelEditor`); seeing which APIs
-are on (`serviceusage.serviceUsageViewer`). Every role is on `bwgc-e2e` only.
+are on (`serviceusage.serviceUsageViewer`); the weekly country list refresh, a
+Cloud Run job started by Cloud Scheduler (`run.admin`, `cloudscheduler.admin`),
+its two custom roles (`iam.roleAdmin`) and granting those two roles and no
+other (`resourcemanager.projectIamAdmin`, limited by an IAM condition). Every
+role is on `bwgc-e2e` only.
 
 CI cannot create, delete or change service accounts, or act as any account but
-`v4-gce-inst`: IAM conditions can't limit service-account roles by name, so the
-instances share one account made here, and CI holds `iam.serviceAccountUser` on
-that account alone. The Mac run still creates and deletes its own account, so
+`v4-gce-inst` and `v4-gce-cb`: IAM conditions can't limit service-account roles
+by name, so the instances and the refresh job share accounts made here, and CI
+holds `iam.serviceAccountUser` on those two alone. The Mac run still creates and deletes its own account, so
 that path of `bwgc.sh install` stays tested there.
 
 With `acme` ticked, the job also gets `CF_DNS_TOKEN` and `CF_ZONE_ID`, creates
@@ -86,4 +106,5 @@ which fails the run if anything is left behind.
 
 To take it away: `gcloud iam workload-identity-pools delete github-v4 --location global`
 and `gcloud iam service-accounts delete` for `v4-gce-ci@bwgc-e2e.iam.gserviceaccount.com` and
-`v4-gce-inst@bwgc-e2e.iam.gserviceaccount.com`, then remove the project bindings for `v4-gce-ci`.
+`v4-gce-inst@bwgc-e2e.iam.gserviceaccount.com` and `v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com`, then remove the project
+bindings for `v4-gce-ci`.

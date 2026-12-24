@@ -43,8 +43,10 @@ same account share it):
 | Secret Manager | one secret, one active version, read at each vault start | 6 active versions and 10,000 reads a month | [Free Tier: Secret Manager](https://cloud.google.com/free/docs/free-cloud-features#secret-manager), [pricing](https://cloud.google.com/secret-manager/pricing) |
 | Uptime check | every 15 minutes from 3 regions, about 9,000 runs a month | 1 million runs a project; alerts on uptime metrics are not charged | [Observability pricing](https://cloud.google.com/products/observability/pricing) |
 | VPC firewall rules | the allow rules, and the country block's deny rules | free | [Firewall pricing](https://cloud.google.com/firewall/pricing) |
+| Cloud Run job (country block only) | the weekly list refresh: about 1 minute of 1 vCPU and 512 MiB a week | 240,000 vCPU-seconds and 450,000 GiB-seconds a month, per billing account | [Cloud Run pricing: Jobs](https://cloud.google.com/run/pricing#jobs) |
+| Cloud Scheduler (country block only) | one job that starts the refresh weekly | 3 jobs a month per billing account (other projects on the same billing account count too) | [Cloud Scheduler pricing](https://cloud.google.com/scheduler/pricing) |
 | IAP TCP forwarding (ssh) | the operator's ssh | no charge | [IAP pricing](https://cloud.google.com/iap/pricing) |
-| IAM, service account | one account, two grants | free | [IAM pricing](https://cloud.google.com/iam/pricing) |
+| IAM, service accounts and roles | one account with two grants; with the country block, a second account and two custom roles | free | [IAM pricing](https://cloud.google.com/iam/pricing) |
 | Cloud Shell | where bwgc.sh runs | free | [Free Tier: Cloud Shell](https://cloud.google.com/free/docs/free-cloud-features) |
 
 OS Login, Shielded VM and the Container-Optimized OS image have no price of their own on
@@ -96,9 +98,18 @@ redirects to HTTPS. The address lists are [ipdeny.com](https://www.ipdeny.com/ip
 aggregated country zones, at most 4,000 ranges per rule (Google allows 5,000). `migrate`
 carries a v3 install's `COUNTRIES` over.
 
-The lists change. The weekly check compares the ranges in the rules with ipdeny's current
-lists and mails you when more than 2% of a country's ranges are missing; running the same
-`countries` command again brings the rules up to date.
+The lists change, so the rules keep up on their own. Every Sunday Cloud Scheduler starts a
+Cloud Run job (Google's `google/cloud-sdk` image, free within the limits above) that fetches
+the lists again and rewrites the rules. The job runs as its own service account, which may
+change firewall rules and nothing else; the vault's account may only read them, so a
+compromised vault cannot open the firewall. The vault's Monday check then mails you:
+
+- that a country's list changed, and how many ranges it now has;
+- that the job kept the old rules because a list looked wrong (a range wider than /8, or more
+  than half again as many ranges as last time), with the reason;
+- that the job has not run for over 9 days.
+
+`countries ... off` and `rollback` remove the job, its schedule and its account.
 
 ## No fail2ban in v4.0
 

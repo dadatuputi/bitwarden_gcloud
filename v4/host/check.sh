@@ -16,16 +16,16 @@ mail_env "$mailenv"
 s=$(tr -d ' \n' < "$DATA/config.json" 2>/dev/null | sed -n 's/.*"signups_allowed":\(true\|false\).*/\1/p')
 [ -z "$s" ] || echo "SIGNUPS_ALLOWED=$s" >> "$mailenv"
 
-fw=
-[ ! -s "$STATE/firewall-ranges" ] || fw="-v $STATE/firewall-ranges:/fw:ro"
+fw=$(mktemp "${BWGC_RUN:-/run}/bwgc-fw.XXXXXX")
+country_status > "$fw"
 rc=0
 # shellcheck disable=SC2086,SC2046
-out=$(job --network bwgc --memory 64m --tmpfs /tmp --env-file "$mailenv" $fw $(secret_mount) \
+out=$(job --network bwgc --memory 64m --tmpfs /tmp --env-file "$mailenv" -v "$fw:/fw:ro" $(secret_mount) \
 	-e "HOST_VERSION=$HOST_VERSION" -e "COS_MILESTONE=$milestone" -e "UPDATE_STRATEGY=$strategy" \
 	-e "LAST_UPDATE_OK=$(read_state last-update-ok)" -e "LAST_BACKUP_OK=$(read_state last-backup-ok)" \
 	-e "LAST_UPLOAD_OK=$(read_state last-upload-ok)" -e "BACKUP_BYTES=$(read_state last-backup-bytes)" \
 	-e "BACKUP_BUCKET=${BACKUP_BUCKET:-}" -e "BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-90}" \
 	-e "DOMAIN=$DOMAIN" -- check) || rc=$?
-rm -f "$mailenv"
+rm -f "$mailenv" "$fw"
 printf '%s\n' "$out" | tee "$STATE/last-check"
 exit "$rc"

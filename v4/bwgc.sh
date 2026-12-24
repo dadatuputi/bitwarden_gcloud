@@ -274,10 +274,129 @@ ensure_firewall() {
 
 # VPC firewall rules (free) drop HTTPS from the listed countries before it
 # reaches the instance, so scanners there get no reply and cause no billed
-# outbound traffic. The address lists are ipdeny.com's; the weekly check mails
-# when they have moved on, and running this again brings the rules up to date.
-# Port 80 stays open for Let's Encrypt.
+# outbound traffic. Port 80 stays open for Let's Encrypt. The lists are
+# ipdeny.com's. The section between the two markers runs here and, every
+# week, in a Cloud Run job with its own service account, so the vault itself
+# never holds a right to change the firewall. The first rule of each country
+# carries a status line that the vault's weekly check reads and mails about.
+# --- country block -------------------------------------------------------------
 CB_URL=${BWGC_CB_URL:-https://www.ipdeny.com/ipblocks/data/aggregated}
+cb_rules() { gc compute firewall-rules list --filter="name~^$TAG-block-$1" --format="$2"; }
+cb_apply() { # cb_apply <codes> <target service account>: changes nothing unless every list looks right
+	tmp=$(mktemp -d); keep=' '; bad=; today=$(date -u +%F)
+	for c in $1; do
+		curl -fsS --max-time 60 "$CB_URL/$c-aggregated.zone" | tr -d '\r' | grep -E '^[0-9.]+/[0-9]+$' | sort > "$tmp/$c" || true
+		cb_rules "$c-" 'value(sourceRanges.list())' | tr ',;' '\n\n' | grep . | sort > "$tmp/$c.now" || true
+		now=$(wc -l < "$tmp/$c.now" | tr -d ' '); got=$(wc -l < "$tmp/$c" | tr -d ' ')
+		wide=$(awk -F/ '$2 < 8' "$tmp/$c" | head -1)
+		why=
+		# A broken list must not turn into a block on everyone.
+		if [ "$got" -eq 0 ]; then why="could not fetch the list for $c from $CB_URL"
+		elif [ -n "$wide" ]; then why="the list for $c holds $wide, wider than /8"
+		elif [ "$now" -gt 0 ] && [ "$got" -gt $((now * 3 / 2)) ] && [ -z "${BWGC_CB_FORCE:-}" ]; then
+			why="the list for $c grew from $now to $got ranges; to accept it, run bwgc.sh countries again with BWGC_CB_FORCE=1"
+		fi
+		[ -n "$why" ] || continue
+		echo "kept the rules for $c: $why" >&2; bad=1
+		old=$(cb_rules "$c-1\$" 'value(description)' || true)
+		[ "$now" -eq 0 ] || gc compute firewall-rules update "$TAG-block-$c-1" --description "${old%% kept=*} kept=$today $why" >/dev/null
+	done
+	if [ -n "$bad" ]; then rm -rf "$tmp"; return 1; fi
+	for c in $1; do
+		changed=$today
+		if cmp -s "$tmp/$c" "$tmp/$c.now"; then
+			changed=$(cb_rules "$c-1\$" 'value(description)' | sed -n 's/.* changed=\([0-9-]*\).*/\1/p')
+		fi
+		got=$(wc -l < "$tmp/$c" | tr -d ' ')
+		split -l 4000 "$tmp/$c" "$tmp/$c.part."
+		n=0
+		for part in "$tmp/$c.part."*; do
+			n=$((n + 1)); r=$TAG-block-$c-$n; keep="$keep$r "
+			d=; [ "$n" -gt 1 ] || d="bwgc $c ranges=$got checked=$today changed=$changed"
+			if [ -n "$(cb_rules "$c-$n\$" 'value(name)')" ]; then
+				gc compute firewall-rules update "$r" --source-ranges "$(paste -sd, "$part")" \
+					--target-service-accounts "$2" --description "$d" >/dev/null || { rm -rf "$tmp"; return 1; }
+			else
+				gc compute firewall-rules create "$r" --direction INGRESS --action deny --rules tcp:443 --priority 900 \
+					--source-ranges "$(paste -sd, "$part")" --target-service-accounts "$2" --description "$d" >/dev/null \
+					|| { rm -rf "$tmp"; return 1; }
+			fi
+		done
+		echo "the firewall drops HTTPS from $c: $got address ranges in $n rule(s)"
+	done
+	for r in $(cb_rules "" 'value(name)'); do
+		case "$keep" in *" $r "*) ;; *) gc compute firewall-rules delete "$r" >/dev/null || return 1; echo "deleted firewall rule $r" ;; esac
+	done
+	rm -rf "$tmp"
+}
+cb_job() { # the weekly Cloud Run job's entry point
+	set -eu
+	gc() { gcloud --project "$PROJECT" --quiet "$@"; }
+	rc=0; cb_apply "$CODES" "$TARGET_SA" || rc=$?
+	# Cloud Run keeps the image it was deployed with: take Google's newest for next week.
+	gc run jobs update "$TAG-countries" --region "$REGION" --image "$CB_IMAGE" >/dev/null \
+		|| echo "could not move the job to the newest $CB_IMAGE" >&2
+	return "$rc"
+}
+# --- end of the country block ----------------------------------------------------
+
+CB_IMAGE=${BWGC_CB_IMAGE:-google/cloud-sdk:alpine}
+CB_SCHEDULE=${BWGC_CB_SCHEDULE:-17 3 * * 0}
+cb_names() {
+	CB_JOB=$TAG-countries
+	CB_SA=${BWGC_CB_SA:-$(printf '%s' "$TAG-countries" | cut -c1-30 | sed 's/-*$//')@$PROJECT.iam.gserviceaccount.com}
+}
+ensure_role() { # ensure_role <id> <title> <permissions>
+	st=$(gc iam roles describe "$1" --project "$PROJECT" --format='value(deleted)' 2>/dev/null) || st=missing
+	case "$st" in
+	missing) gc iam roles create "$1" --project "$PROJECT" --title "$2" --permissions "$3" --stage GA >/dev/null ;;
+	True) gc iam roles undelete "$1" --project "$PROJECT" >/dev/null
+		gc iam roles update "$1" --project "$PROJECT" --permissions "$3" >/dev/null ;;
+	*) gc iam roles update "$1" --project "$PROJECT" --permissions "$3" >/dev/null ;;
+	esac
+}
+cb_job_ensure() { # cb_job_ensure <codes> <vault service account>
+	cb_names
+	for api in run.googleapis.com cloudscheduler.googleapis.com; do
+		gc services list --enabled --format='value(config.name)' | grep -qx "$api" || gc services enable "$api" >/dev/null
+	done
+	[ -n "${BWGC_CB_SA:-}" ] || gc iam service-accounts describe "$CB_SA" >/dev/null 2>&1 \
+		|| gc iam service-accounts create "${CB_SA%%@*}" --display-name "bitwarden_gcloud weekly country list refresh" >/dev/null
+	ensure_role bwgcCountryBlock "bitwarden_gcloud country block" \
+		compute.firewalls.create,compute.firewalls.delete,compute.firewalls.get,compute.firewalls.list,compute.firewalls.update,compute.networks.updatePolicy,compute.globalOperations.get
+	ensure_role bwgcFirewallReader "bitwarden_gcloud firewall reader" compute.firewalls.list
+	grant "let $CB_SA change firewall rules" projects add-iam-policy-binding "$PROJECT" \
+		--member "serviceAccount:$CB_SA" --role "projects/$PROJECT/roles/bwgcCountryBlock" --condition None
+	grant "let $2 read firewall rules" projects add-iam-policy-binding "$PROJECT" \
+		--member "serviceAccount:$2" --role "projects/$PROJECT/roles/bwgcFirewallReader" --condition None
+	code=$(sed -n '/^# --- country block ---/,/^# --- end of the country block ---/p' "$0" | base64 | tr -d '\n')
+	gc run jobs deploy "$CB_JOB" --region "$REGION" --image "$CB_IMAGE" --service-account "$CB_SA" \
+		--cpu 1 --memory 512Mi --max-retries 1 --task-timeout 15m --command sh \
+		--args '-c,echo "$CB_CODE" | base64 -d > /tmp/cb.sh && . /tmp/cb.sh && cb_job' \
+		--set-env-vars "CB_CODE=$code,PROJECT=$PROJECT,REGION=$REGION,TAG=$TAG,CODES=$1,TARGET_SA=$2,BWGC_CB_URL=$CB_URL,CB_IMAGE=$CB_IMAGE" >/dev/null
+	# It starts itself on schedule and moves itself to Google's newest image; nothing else.
+	for r in run.invoker run.developer; do
+		grant "let $CB_SA run and update $CB_JOB" run jobs add-iam-policy-binding "$CB_JOB" --region "$REGION" \
+			--member "serviceAccount:$CB_SA" --role "roles/$r"
+	done
+	[ -n "${BWGC_CB_SA:-}" ] || grant "let $CB_SA act as itself" iam service-accounts add-iam-policy-binding "$CB_SA" \
+		--member "serviceAccount:$CB_SA" --role roles/iam.serviceAccountUser
+	verb=create; gc scheduler jobs describe "$CB_JOB" --location "$REGION" >/dev/null 2>&1 && verb=update
+	gc scheduler jobs "$verb" http "$CB_JOB" --location "$REGION" --schedule "$CB_SCHEDULE" --time-zone Etc/UTC \
+		--uri "https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$CB_JOB:run" --http-method POST \
+		--oauth-service-account-email "$CB_SA" >/dev/null
+	echo "the Cloud Run job $CB_JOB refreshes the lists every week ($CB_SCHEDULE UTC), as $CB_SA"
+}
+cb_job_remove() { # cb_job_remove <vault service account>
+	cb_names
+	gc scheduler jobs delete "$CB_JOB" --location "$REGION" >/dev/null 2>&1 && echo "deleted the schedule $CB_JOB" || true
+	gc run jobs delete "$CB_JOB" --region "$REGION" >/dev/null 2>&1 && echo "deleted the Cloud Run job $CB_JOB" || true
+	gc projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:$CB_SA" \
+		--role "projects/$PROJECT/roles/bwgcCountryBlock" --condition None >/dev/null 2>&1 || true
+	[ -z "${1:-}" ] || gc projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:$1" \
+		--role "projects/$PROJECT/roles/bwgcFirewallReader" --condition None >/dev/null 2>&1 || true
+	[ -n "${BWGC_CB_SA:-}" ] || { gc iam service-accounts delete "$CB_SA" >/dev/null 2>&1 && echo "deleted service account $CB_SA"; } || true
+}
 country_firewall() { # country_firewall <instance> <cn,au | off>
 	codes=$(printf '%s' "$2" | tr 'A-Z,\t' 'a-z  ' | tr -s ' ' | sed 's/^ //; s/ $//')
 	[ "$codes" != off ] || codes=
@@ -286,46 +405,18 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 	done
 	load_settings "$1"
 	sa=$(gc compute instances describe "$1" --zone "$ZONE" --format='value(serviceAccounts[0].email)')
-	other=$(gc compute firewall-rules list --filter="name~^$TAG-block-" --format='value(targetServiceAccounts.list())' \
-		| tr ',;' '\n\n' | grep -v -x -F "$sa" | grep . | head -1 || true)
+	other=$(cb_rules "" 'value(targetServiceAccounts.list())' | tr ',;' '\n\n' | grep -v -x -F "$sa" | grep . | head -1 || true)
 	[ -z "$other" ] || die "the country block serves one instance per project, and $other has it: run 'countries off' for that instance first"
-	tmp=$(mktemp -d); keep=' '; : > "$tmp/all"
-	for c in $codes; do
-		curl -fsS --max-time 60 "$CB_URL/$c-aggregated.zone" | tr -d '\r' | grep -E '^[0-9.]+/[0-9]+$' > "$tmp/$c" || true
-		[ -s "$tmp/$c" ] || { rm -rf "$tmp"; die "could not fetch the address ranges for $c from $CB_URL"; }
-		# A broken list must not turn into a block on everyone.
-		wide=$(awk -F/ '$2 < 8' "$tmp/$c" | head -1)
-		[ -z "$wide" ] || { rm -rf "$tmp"; die "the list for $c holds $wide, wider than /8: not using it"; }
-		now=$(gc compute firewall-rules list --filter="name~^$TAG-block-$c-" --format='value(sourceRanges.list())' \
-			| tr ',;' '\n\n' | grep -c . || true)
-		got=$(wc -l < "$tmp/$c" | tr -d ' ')
-		if [ "$now" -gt 0 ] && [ "$got" -gt $((now * 3 / 2)) ] && [ -z "${BWGC_CB_FORCE:-}" ]; then
-			rm -rf "$tmp"; die "the list for $c grew from $now to $got ranges; if that is right, run again with BWGC_CB_FORCE=1"
-		fi
-		split -l 4000 "$tmp/$c" "$tmp/$c.part."
-		n=0
-		for part in "$tmp/$c.part."*; do
-			n=$((n + 1)); r=$TAG-block-$c-$n; keep="$keep$r "
-			ranges=$(paste -sd, "$part")
-			if gc compute firewall-rules describe "$r" >/dev/null 2>&1; then
-				gc compute firewall-rules update "$r" --source-ranges "$ranges" --target-service-accounts "$sa" >/dev/null
-			else
-				gc compute firewall-rules create "$r" --direction INGRESS --action deny --rules tcp:443 \
-					--priority 900 --source-ranges "$ranges" --target-service-accounts "$sa" >/dev/null
-			fi
-		done
-		cat "$tmp/$c" >> "$tmp/all"
-		echo "the firewall drops HTTPS from $c: $(wc -l < "$tmp/$c" | tr -d ' ') address ranges in $n rule(s)"
-	done
-	for r in $(gc compute firewall-rules list --filter="name~^$TAG-block-" --format='value(name)'); do
-		case "$keep" in *" $r "*) ;; *) gc compute firewall-rules delete "$r" >/dev/null; echo "deleted firewall rule $r" ;; esac
-	done
-	[ -n "$codes" ] || echo "the firewall blocks no countries"
-	# What the rules hold, so the weekly check can tell when the lists move on.
-	{ echo "# countries: $codes"; sort "$tmp/all"; } | vm "$1" \
-		"sudo sh -c 'umask 022; d=$MOUNT/state; cat > \$d/firewall-ranges.new && mv \$d/firewall-ranges.new \$d/firewall-ranges'" \
-		|| echo "WARNING: could not record the ranges on $1; its weekly check will not see when they go stale" >&2
-	rm -rf "$tmp"
+	cb_apply "$codes" "$sa" || die "the firewall rules were not all written (above)"
+	if [ -z "$codes" ]; then
+		cb_job_remove "$sa"
+		echo "the firewall blocks no countries"
+		return 0
+	fi
+	cb_job_ensure "$codes" "$sa"
+	echo "running $CB_JOB once to check it works..."
+	gc run jobs execute "$CB_JOB" --region "$REGION" --wait >/dev/null \
+		|| echo "WARNING: $CB_JOB failed; its log: gcloud logging read 'resource.labels.job_name=$CB_JOB' --limit 20" >&2
 }
 
 # Google checks https://DOMAIN/alive from three US locations every 15 minutes
@@ -760,6 +851,7 @@ cmd_rollback() {
 		gc compute firewall-rules delete "$r" >/dev/null && echo "deleted firewall rule $r" \
 			|| echo "WARNING: could not delete firewall rule $r" >&2
 	done
+	cb_job_remove "$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(serviceAccounts[0].email)' 2>/dev/null || true)"
 	echo "$TO_INSTANCE serves the vault again on v3. $INSTANCE is stopped."
 }
 

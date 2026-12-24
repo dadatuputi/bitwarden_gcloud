@@ -107,24 +107,32 @@ check() {
 		[ "$total" -lt 4000000000 ] || add "backups of this size kept for ${BACKUP_RETENTION_DAYS:-90} days need about $((total / 1000000000)) GB, over the 5 GB free tier"
 	fi
 
-	# /fw: the ranges bwgc.sh put in the firewall, headed "# countries: cn au".
-	if [ -s /fw ]; then
-		cs=$(sed -n '1s/^# countries: //p' /fw)
-		for c in $cs; do
-			now=$(curl -fsS --max-time 60 "${CB_URL:-https://www.ipdeny.com/ipblocks/data/aggregated}/$c-aggregated.zone" \
-				| tr -d '\r' | grep -E '^[0-9.]+/[0-9]+$') || { add "could not fetch the address list for $c"; continue; }
-			total=$(printf '%s\n' "$now" | wc -l)
-			new=$(printf '%s\n' "$now" | awk 'NR == FNR { a[$0]; next } !($0 in a)' /fw - | wc -l)
-			[ "$new" -le $((total / 50)) ] || add "the address list for $c has $new ranges the firewall lacks: run 'bwgc.sh countries --instance NAME $(echo "$cs" | tr ' ' ,)' again"
-		done
-	fi
+	# /fw: one line per blocked country, from its first firewall rule:
+	# "bwgc cn ranges=N checked=DATE changed=DATE[ kept=DATE why]".
+	news=
+	while read -r w c rest; do
+		[ "$w" = bwgc ] || continue
+		v() { printf '%s\n' " $rest" | sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
+		checked=$(v checked); changed=$(v changed)
+		ck=$(date -u -d "$checked" +%s 2>/dev/null || echo 0)
+		[ "$(age_days "$ck")" -le 9 ] || add "the address list for $c was last refreshed on ${checked:-an unknown date}: the weekly Cloud Run job has stopped (see its log in the Cloud console, Cloud Run, Jobs)"
+		case "$rest" in *" kept="*) add "the weekly job kept the old firewall rules for $c: ${rest#* kept=}" ;; esac
+		ch=$(date -u -d "$changed" +%s 2>/dev/null || echo 0)
+		[ "$(age_days "$ch")" -gt 7 ] || news="${news}- the address list for $c changed on $changed; the firewall now drops HTTPS from its $(v ranges) ranges
+"
+	done < "$( [ -r /fw ] && echo /fw || echo /dev/null)"
 
 	[ "${SIGNUPS_ALLOWED:-true}" = false ] || add "sign-ups are open: anyone who finds https://${DOMAIN:-the vault} can create an account. Once your accounts exist, run: bwgc.sh env set SIGNUPS_ALLOWED=false"
 
 	if [ -z "$problems" ]; then
 		echo "bwgc check: all good"
+		if [ -n "$news" ]; then
+			printf '%s' "$news"
+			[ -z "${SMTP_HOST:-}" ] || [ -z "${ALERT_EMAIL:-}" ] || mail "country lists refreshed" "$news" || log "could not send the e-mail"
+		fi
 		return 0
 	fi
+	problems="$problems$news"
 	printf 'bwgc check found problems:\n%s' "$problems"
 	if [ -n "${SMTP_HOST:-}" ] && [ -n "${ALERT_EMAIL:-}" ]; then
 		mail "needs attention" "$problems" || log "could not send the alert e-mail"

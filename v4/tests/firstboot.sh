@@ -47,7 +47,7 @@ exec)
 run)
 	shift; cmd=
 	while [ $# -gt 0 ]; do
-		case "$1" in *@sha256:*) shift; cmd="$*"; break ;; --env-file) cat "$2" > "$FB/envfile"; cat "$2" >> "$FB/envfiles" ;; esac
+		case "$1" in *@sha256:*) shift; cmd="$*"; break ;; --env-file) cat "$2" > "$FB/envfile"; cat "$2" >> "$FB/envfiles" ;; -v) case "$2" in *:/fw:ro) cat "${2%%:*}" > "$FB/fw" ;; esac ;; esac
 		shift
 	done
 	case "$cmd" in
@@ -70,6 +70,9 @@ case "$*" in
 *secretmanager.googleapis.com*/bwgc-secrets/versions/latest:access*)
 	[ ! -e "$FB/sm-down" ] || exit 22
 	printf '{\n  "name": "x",\n  "payload": {\n    "data": "%s"\n  }\n}\n' "$(printf '# a comment\nSMTP_PASSWORD=s3 cret\nADMIN_TOKEN=t=x' | base64 | tr -d '\n')" ;;
+*compute.googleapis.com/compute/v1/projects/p/global/firewalls*)
+	[ -e "$FB/fw-rules" ] || exit 22
+	printf '{\n  "items": [\n    {\n      "description": "%s"\n    },\n    {\n      "description": ""\n    },\n    {\n      "description": "someone else'"'"'s rule"\n    }\n  ]\n}\n' "$(cat "$FB/fw-rules")" ;;
 *metadata*) exit 22 ;;
 *) exit 7 ;;
 esac
@@ -149,11 +152,11 @@ check "it stamps last-update-ok" '[ -n "$(st last-update-ok)" ]'
 check "backup.sh succeeds on the first day" 'run_ backup.sh'
 check "it stamps last-backup-ok" '[ -n "$(st last-backup-ok)" ] && [ -s "$MNT/backups/bwgc-20261224.tar.gz" ]'
 check "it leaves no snapshot behind" '! ls "$MNT/data"/db_*.sqlite3 >/dev/null 2>&1'
-check "check.sh succeeds on a new disk" 'run_ check.sh && grep -q "all checks passed" "$T/out" && ! called "/fw:ro"'
+check "check.sh succeeds on a new disk" 'run_ check.sh && grep -q "all checks passed" "$T/out" && [ ! -s "$FB/fw" ]'
 check "  with the mail password from Secret Manager as a file, and no other secret" 'grep -qx "SMTP_PASSWORD_FILE=/run/secrets/SMTP_PASSWORD" "$FB/envfile" && called "/run/secrets/SMTP_PASSWORD:ro" && ! grep -q "ADMIN\|s3 cret" "$FB/envfile"'
-printf '# countries: cn\n1.0.0.0/24\n' > "$MNT/state/firewall-ranges"
-check "  and it hands the check the country block's ranges when there is one" 'run_ check.sh && called "$MNT/state/firewall-ranges:/fw:ro"'
-rm -f "$MNT/state/firewall-ranges"
+echo "bwgc cn ranges=5515 checked=2026-12-20 changed=2026-12-13" > "$FB/fw-rules"
+check "  and it hands the check the status line of each blocked country, read from the firewall rules" 'run_ check.sh && [ "$(cat "$FB/fw")" = "bwgc cn ranges=5515 checked=2026-12-20 changed=2026-12-13" ] && [ -z "$(ls "${BWGC_RUN:?}"/bwgc-fw.* 2>/dev/null)" ]'
+rm -f "$FB/fw-rules"
 printf '{\n  "signups_allowed": false,\n  "admin_token": "x"\n}\n' > "$MNT/data/config.json"
 check "the check takes the sign-up setting from the admin page, not the vault's other settings" 'run_ check.sh && [ "$(tail -1 "$FB/envfile")" = SIGNUPS_ALLOWED=false ] && ! grep -q admin_token "$FB/envfile"'
 rm -f "$MNT/data/config.json"

@@ -108,7 +108,6 @@ case "$1 $2 $3" in
 	*"healthy vaultwarden && healthy bwgc"*|*"curl -sf -o /dev/null http://localhost:80/alive"*)
 		[ -n "$disk" ] && [ ! -e "$G/unhealthy-$n" ] ;;
 	*"compose.sh up"*) echo "$n" >> "$G/compose-up" ;;
-	*firewall-ranges*) cat > "$G/fw-ranges-$n" ;;
 	*bwgc.digest*) echo "ghcr.io/x/y@sha256:1111111111111111111111111111111111111111111111111111111111111111" ;;
 	"sudo cat "*) echo archive ;;
 	*) echo "fake gcloud: unknown command for $n: $c" >&2; exit 1 ;;
@@ -116,9 +115,11 @@ case "$1 $2 $3" in
 "compute firewall-rules describe") case "$4" in *-block-*) [ -e "$G/fw/$4" ] ;; *) exit 0 ;; esac ;;
 "compute firewall-rules create"|"compute firewall-rules update")
 	case "$4" in *-block-*) ;; *) exit 0 ;; esac
-	[ ! -e "$G/fw-broken" ] || exit 1; mkdir -p "$G/fw"
-	[ "$3" = update ] || printf '%s %s %s %s\n' "$(arg --direction "$@")" "$(arg --action "$@")" "$(arg --rules "$@")" "$(arg --priority "$@")" > "$G/fw/$4.head"
-	printf '%s\n%s\n' "$(arg --target-service-accounts "$@")" "$(arg --source-ranges "$@")" > "$G/fw/$4" ;;
+	[ ! -e "$G/fw-broken" ] || exit 1; mkdir -p "$G/fw"; rf=$G/fw/$4
+	[ "$3" = update ] || printf '%s %s %s %s\n' "$(arg --direction "$@")" "$(arg --action "$@")" "$(arg --rules "$@")" "$(arg --priority "$@")" > "$rf.head"
+	l() { x=$1; v=$(arg "$@"); shift; case " $* " in *" $x "*|*" $x="*) echo "$v" ;; *) sed -n "${N}p" "$rf" 2>/dev/null ;; esac; }
+	N=1 a=$(l --target-service-accounts "$@"); N=2 b=$(l --source-ranges "$@"); N=3 c=$(l --description "$@")
+	printf '%s\n%s\n%s\n' "$a" "$b" "$c" > "$rf" ;;
 "compute firewall-rules delete") rm -f "$G/fw/$4" "$G/fw/$4.head" ;;
 "compute firewall-rules list")
 	re=$(arg --filter "$@"); re=${re#name~}
@@ -128,9 +129,33 @@ case "$1 $2 $3" in
 		case "$(arg --format "$@")" in
 		*targetServiceAccounts*) sed -n 1p "$f" ;;
 		*sourceRanges*) sed -n 2p "$f" ;;
+		*description*) sed -n 3p "$f" ;;
 		*) basename "$f" ;;
 		esac
 	done ;;
+"services enable "*) echo "$3" >> "$G/apis" ;;
+"iam service-accounts create") echo "$4" >> "$G/sas" ;;
+"iam service-accounts delete") grep -vx "${4%%@*}" "$G/sas" > "$G/sas.x" || true; mv "$G/sas.x" "$G/sas" ;;
+"iam roles describe") [ -e "$G/roles/$4" ] ;;
+"iam roles create"|"iam roles update") mkdir -p "$G/roles"; arg --permissions "$@" > "$G/roles/$4" ;;
+"projects add-iam-policy-binding "*) echo "$(arg --member "$@") $(arg --role "$@")" >> "$G/pbind" ;;
+"projects remove-iam-policy-binding "*) grep -vxF "$(arg --member "$@") $(arg --role "$@")" "$G/pbind" > "$G/pbind.x" || true; mv "$G/pbind.x" "$G/pbind" ;;
+"run jobs deploy")
+	printf '%s\n' "$(arg --image "$@")" "$(arg --service-account "$@")" "$(arg --args "$@")" > "$G/job"
+	arg --set-env-vars "$@" > "$G/job.env" ;;
+"run jobs add-iam-policy-binding") echo "$(arg --member "$@") $(arg --role "$@")" >> "$G/job.invoker" ;;
+"run jobs update") arg --image "$@" > "$G/job.image" ;;
+"iam service-accounts add-iam-policy-binding") echo "$4 $(arg --member "$@") $(arg --role "$@")" > "$G/sa.self" ;;
+"run jobs execute")
+	[ -e "$G/job" ] || exit 1
+	failing "job execute" && exit 1
+	cmd=$(sed -n 3p "$G/job")
+	( IFS=,; for kv in $(cat "$G/job.env"); do export "$kv"; done; unset IFS; sh -c "${cmd#-c,}" ) >> "$G/job.log" 2>&1 ;;
+"run jobs delete") rm -f "$G/job" "$G/job.env" "$G/job.invoker" ;;
+"scheduler jobs describe") [ -e "$G/sched" ] ;;
+"scheduler jobs create"|"scheduler jobs update")
+	printf '%s\n' "$(arg --schedule "$@")" "$(arg --uri "$@")" "$(arg --oauth-service-account-email "$@")" > "$G/sched" ;;
+"scheduler jobs delete") rm -f "$G/sched" ;;
 "services list "*) echo secretmanager.googleapis.com ;;
 "secrets describe "*) [ -d "$G/sec/$3" ] ;;
 "secrets create "*) mkdir -p "$G/sec/$3"; cat > "$G/sec/$3/1" ;;
@@ -139,7 +164,8 @@ case "$1 $2 $3" in
 "secrets versions add") s=$G/sec/$4; failing "secret add" && exit 1; n=$(ls "$s" | grep -c .); cat > "$s/$((n + 1))" ;;
 "secrets versions list") ls "$G/sec/$4" | grep -vx '.*\.gone' | sort -rn ;;
 "secrets versions destroy") s=$G/sec/$(arg --secret "$@"); mv "$s/$4" "$s/$4.gone" ;;
-"iam service-accounts describe"|"storage buckets describe") exit 0 ;;
+"iam service-accounts describe") case "$4" in bwgc-countries@*) grep -qx bwgc-countries "$G/sas" 2>/dev/null ;; *) exit 0 ;; esac ;;
+"storage buckets describe") exit 0 ;;
 "storage buckets add-iam-policy-binding") exit 0 ;;
 *) echo "fake gcloud: unhandled: $*" >&2; exit 1 ;;
 esac
@@ -249,7 +275,18 @@ inst v4 RUNNING v3data 203.0.113.7 "bwgc"; echo "TAG='bwgc'" > "$G/i/v4/settings
 F=$G/fw
 # shellcheck disable=SC2086
 check "countries writes deny rules for HTTPS from those countries" 'run countries --instance v4 $COMMON cn,AU && [ "$(cat "$F/bwgc-block-cn-1.head")" = "INGRESS deny tcp:443 900" ] && [ "$(sed -n 1p "$F/bwgc-block-cn-1")" = sa@p.iam.gserviceaccount.com ] && [ "$(sed -n 2p "$F/bwgc-block-cn-1")" = "1.0.0.0/24,2.0.0.0/16" ] && [ "$(sed -n 2p "$F/bwgc-block-au-1")" = 3.0.0.0/8 ]'
-check "  and records the ranges on the instance for the weekly check" '[ "$(sed -n 1p "$G/fw-ranges-v4")" = "# countries: cn au" ] && [ "$(wc -l < "$G/fw-ranges-v4")" = 4 ]'
+today=$(date -u +%F)
+check "  and notes the count and date on each country's first rule, for the weekly check" '[ "$(sed -n 3p "$F/bwgc-block-cn-1")" = "bwgc cn ranges=2 checked=$today changed=$today" ]'
+check "  and sets up the weekly job, run by Cloud Scheduler as its own account" '[ "$(sed -n 2p "$G/sched")" = "https://run.googleapis.com/v2/projects/p/locations/us-east1/jobs/bwgc-countries:run" ] && [ "$(sed -n 3p "$G/sched")" = bwgc-countries@p.iam.gserviceaccount.com ] && [ "$(sed -n 2p "$G/job")" = bwgc-countries@p.iam.gserviceaccount.com ] && [ "$(cat "$G/job.invoker" | tr "\n" " ")" = "serviceAccount:bwgc-countries@p.iam.gserviceaccount.com roles/run.invoker serviceAccount:bwgc-countries@p.iam.gserviceaccount.com roles/run.developer " ] && [ "$(cat "$G/sa.self")" = "bwgc-countries@p.iam.gserviceaccount.com serviceAccount:bwgc-countries@p.iam.gserviceaccount.com roles/iam.serviceAccountUser" ]'
+check "  that alone may change firewall rules, and the vault only read them" 'grep -qx "serviceAccount:bwgc-countries@p.iam.gserviceaccount.com projects/p/roles/bwgcCountryBlock" "$G/pbind" && grep -qx "serviceAccount:sa@p.iam.gserviceaccount.com projects/p/roles/bwgcFirewallReader" "$G/pbind" && [ "$(cat "$G/roles/bwgcFirewallReader")" = compute.firewalls.list ] && [ "$(grep -c . "$G/pbind")" = 2 ]'
+check "  and runs the job once, which works" '! grep -q WARNING "$T/out" && grep -q "the firewall drops HTTPS from cn" "$G/job.log"'
+printf '1.0.0.0/24\n2.0.0.0/16\n5.0.0.0/16\n' > "$Z/cn-aggregated.zone"; sed -i "s/changed=[0-9-]*/changed=2000-01-01/" "$F/bwgc-block-au-1"
+check "the weekly job takes up a list that moved on" 'gcloud run jobs execute bwgc-countries --region us-east1 && [ "$(sed -n 2p "$F/bwgc-block-cn-1")" = "1.0.0.0/24,2.0.0.0/16,5.0.0.0/16" ] && [ "$(sed -n 3p "$F/bwgc-block-cn-1")" = "bwgc cn ranges=3 checked=$today changed=$today" ]'
+check "  and moves itself to Google's newest image for next week" '[ "$(cat "$G/job.image")" = google/cloud-sdk:alpine ]'
+check "  and keeps the date of the last change for a list that did not" '[ "$(sed -n 3p "$F/bwgc-block-au-1")" = "bwgc au ranges=1 checked=$today changed=2000-01-01" ]'
+printf '0.0.0.0/1\n' > "$Z/cn-aggregated.zone"
+check "  but keeps the rules of a list that looks wrong, and says why on them" '! gcloud run jobs execute bwgc-countries --region us-east1 && [ "$(sed -n 2p "$F/bwgc-block-cn-1")" = "1.0.0.0/24,2.0.0.0/16,5.0.0.0/16" ] && [ "$(sed -n 3p "$F/bwgc-block-cn-1")" = "bwgc cn ranges=3 checked=$today changed=$today kept=$today the list for cn holds 0.0.0.0/1, wider than /8" ] && [ -e "$F/bwgc-block-au-1" ]'
+printf '1.0.0.0/24\r\n2.0.0.0/16\r\n' > "$Z/cn-aggregated.zone"
 # shellcheck disable=SC2086
 check "a long list is split over rules of 4000 ranges" 'run countries --instance v4 $COMMON "cn ru" && [ "$(sed -n 2p "$F/bwgc-block-ru-1" | tr , "\n" | wc -l)" = 4000 ] && [ "$(sed -n 2p "$F/bwgc-block-ru-2" | tr , "\n" | wc -l)" = 500 ]'
 check "  and a country left out loses its rules" '[ ! -e "$F/bwgc-block-au-1" ] && [ -e "$F/bwgc-block-cn-1" ]'
@@ -271,7 +308,8 @@ check "a list with a range wider than /8 is not used" '! run countries --instanc
 # shellcheck disable=SC2086
 check "the block serves one instance: another one is refused" 'inst v4b RUNNING d2 203.0.113.8 "bwgc" && echo "TAG='"'bwgc'"'" > "$G/i/v4b/settings" && echo other@p.iam.gserviceaccount.com > "$G/i/v4b/sa" && ! run countries --instance v4b $COMMON cn && grep -q "one instance per project" "$T/out" && [ "$(sed -n 1p "$F/bwgc-block-cn-1")" = sa@p.iam.gserviceaccount.com ]'
 # shellcheck disable=SC2086
-check "countries off removes every block rule" 'run countries --instance v4 $COMMON off && [ -z "$(ls "$F")" ] && [ "$(cat "$G/fw-ranges-v4")" = "# countries: " ]'
+check "countries off removes every block rule" 'run countries --instance v4 $COMMON off && [ -z "$(ls "$F")" ]'
+check "  and the weekly job, its schedule, its account and both role grants" '[ ! -e "$G/job" ] && [ ! -e "$G/sched" ] && ! grep -q . "$G/sas" && ! grep -q . "$G/pbind"'
 # shellcheck disable=SC2086
 check "then another instance may use it" 'run countries --instance v4b $COMMON cn && grep -q other@ "$F/bwgc-block-cn-1"'
 
@@ -280,7 +318,7 @@ echo "CN AU" > "$G/v3-countries"
 # shellcheck disable=SC2086
 check "migrate carries v3's country block over" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && [ -e "$G/fw/bwgc-block-cn-1" ] && [ -e "$G/fw/bwgc-block-au-1" ]'
 # shellcheck disable=SC2086
-check "rollback to v3 removes v4's block rules" 'run rollback --instance v4 --to v3 $COMMON && serves v3 && [ -z "$(ls "$G/fw")" ]'
+check "rollback to v3 removes v4's block rules and weekly job" 'run rollback --instance v4 --to v3 $COMMON && serves v3 && [ -z "$(ls "$G/fw")" ] && [ ! -e "$G/job" ] && [ ! -e "$G/sched" ]'
 world fwbroken
 echo "CN" > "$G/v3-countries"; : > "$G/fw-broken"
 # shellcheck disable=SC2086

@@ -9,6 +9,7 @@
 #                     from the newest successful v4 workflow run with gh
 #   --instance-sa EMAIL    the test instances run as this existing account
 #                     instead of one the run creates and deletes (CI.md)
+#   --countries-sa EMAIL   the same for the country list refresh job
 #   --only fresh|migrate   run one of the two scenarios
 #   --keep            leave everything up; clean later with --cleanup-only
 #   --acme NAME --acme-email ADDR
@@ -34,7 +35,7 @@ V4=$ROOT/v4
 REPO=dadatuputi/bitwarden_gcloud
 BRANCH=claude/project-thread-i6xzrc
 VW_OLD=ghcr.io/dani-garcia/vaultwarden@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191
-PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL=''
+PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' CB_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL=''
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -43,6 +44,7 @@ while [ $# -gt 0 ]; do
 	--account) ACCOUNT=$2; shift 2 ;;
 	--images) IMAGES=$2; shift 2 ;;
 	--instance-sa) INSTANCE_SA=$2; shift 2 ;;
+	--countries-sa) CB_SA=$2; shift 2 ;;
 	--only) ONLY=$2; shift 2 ;;
 	--keep) KEEP=1; shift ;;
 	--acme) ACME=$2; shift 2 ;;
@@ -80,6 +82,8 @@ ID=${CLEAN_ID:-$(new_id)}
 case "$ID" in *[!a-z0-9]*|"") echo "bad id: $ID" >&2; exit 2 ;; esac
 P=bwgctest-v4-$ID
 SA_EMAIL=${INSTANCE_SA:-$P@$PROJECT.iam.gserviceaccount.com}
+CB_EMAIL=${CB_SA:-$(printf '%s' "$P-countries" | cut -c1-30 | sed 's/-*$//')@$PROJECT.iam.gserviceaccount.com}
+[ -z "$CB_SA" ] || export BWGC_CB_SA=$CB_SA
 BUCKET=$P
 WORK=$(mktemp -d)
 
@@ -117,6 +121,19 @@ cleanup() {
 	for f in $(g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
 		del "firewall rule" "$f" compute firewall-rules delete "$f"
 	done
+	for j in $(g scheduler jobs list --location "$REGION" --format='value(name.basename())' 2>/dev/null | grep "^$P" || true); do
+		del schedule "$j" scheduler jobs delete "$j" --location "$REGION"
+	done
+	for j in $(g run jobs list --region "$REGION" --format='value(metadata.name)' 2>/dev/null | grep "^$P" || true); do
+		del "Cloud Run job" "$j" run jobs delete "$j" --region "$REGION"
+	done
+	for m in "$SA_EMAIL:bwgcFirewallReader" "$CB_EMAIL:bwgcCountryBlock"; do
+		g projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:${m%%:*}" \
+			--role "projects/$PROJECT/roles/${m#*:}" --condition None >/dev/null 2>&1 || true
+	done
+	if [ -z "$CB_SA" ] && g iam service-accounts describe "$CB_EMAIL" >/dev/null 2>&1; then
+		del "service account" "$CB_EMAIL" iam service-accounts delete "$CB_EMAIL"
+	fi
 	for x in $({ g secrets list --format='value(name.basename())' 2>/dev/null | grep "^$P" || true; }); do
 		del secret "$x" secrets delete "$x"
 	done
@@ -141,6 +158,8 @@ cleanup() {
 		g compute addresses list --filter="name~^$P" --format='value(name)' 2>/dev/null
 		g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null
 		{ g secrets list --format='value(name.basename())' 2>/dev/null | grep "^$P" || true; }
+		{ g scheduler jobs list --location "$REGION" --format='value(name.basename())' 2>/dev/null | grep "^$P" || true; }
+		{ g run jobs list --region "$REGION" --format='value(metadata.name)' 2>/dev/null | grep "^$P" || true; }
 		g monitoring policies list --filter="displayName~$P" --format='value(name)' 2>/dev/null
 		g monitoring uptime list-configs --filter="displayName~$P" --format='value(name)' 2>/dev/null
 		echo "${DNSLEFT:-}"
@@ -448,12 +467,24 @@ EOF
 		if [ "$n" -gt 4000 ]; then pass "  CN's $n ranges, over several rules"; else fail "  CN's ranges, over several rules" "got $n"; fi
 		try "HTTPS from a blocked country gets no answer" wait_for "HTTPS from here to be dropped" 180 blocked4 "$IP" || true
 		expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "port 80 still answers, for Let's Encrypt"
-		expect_in "$(on4 "$I" 'sudo head -1 /mnt/disks/bwgc/state/firewall-ranges')" "# countries: $cc" "the instance records the ranges"
+		today=$(date -u +%F)
+		expect_in "$(g compute firewall-rules describe "$P-block-cn-1" --format='value(description)')" "bwgc cn ranges=$n checked=$today" "the first CN rule carries its status line"
+		expect "$(g scheduler jobs describe "$P-countries" --location "$REGION" --format='value(schedule)')" "17 3 * * 0" "Cloud Scheduler runs the refresh job weekly"
+		expect "$(g run jobs describe "$P-countries" --region "$REGION" --format='value(spec.template.spec.template.spec.serviceAccountName)')" "$CB_EMAIL" "  as its own service account"
+		roles=$(g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$SA_EMAIL" --format='value(bindings.role)')
+		expect "$roles" "projects/$PROJECT/roles/bwgcFirewallReader" "  and the vault's account may only read firewall rules"
+		try "the refresh job runs on Cloud Run" g run jobs execute "$P-countries" --region "$REGION" --wait || true
+		expect_in "$(g compute firewall-rules describe "$P-block-cn-1" --format='value(description)')" "checked=$today changed=$today" "  and leaves the status line current"
 		out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
-		expect "$out" "bwgc check: all good" "  and the weekly check finds them current"
+		expect "$(printf '%s\n' "$out" | sed -n 1p)" "bwgc check: all good" "  and the weekly check finds them current"
+		expect_in "$out" "the address list for cn changed on $today" "  and reports the change"
 	fi
 	try "bwgc.sh countries off" B countries --instance "$I" off || true
 	expect "$(g compute firewall-rules list --filter="name~^$P-block-" --format='value(name)')" "" "  which removes every block rule"
+	expect "$(g run jobs list --region "$REGION" --format='value(metadata.name)' | grep "^$P" || true)" "" "  and the refresh job"
+	expect "$(g scheduler jobs list --location "$REGION" --format='value(name.basename())' | grep "^$P" || true)" "" "  and its schedule"
+	roles=$(g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$SA_EMAIL" --format='value(bindings.role)')
+	expect "$roles" "" "  and the vault's firewall read right"
 	try "served again with no country blocked" wait_for "the vault" 180 alive4 "$IP" || true
 }
 
@@ -526,6 +557,7 @@ migrate() {
 	try "a country block on the migrated vault (AQ)" B countries --instance "$M4" AQ || true
 	must "bwgc.sh rollback" B rollback --instance "$M4" --to "$V3"
 	expect "$(g compute firewall-rules list --filter="name~^$P-block-" --format='value(name)')" "" "rollback removes the v4 country block"
+	expect "$(g run jobs list --region "$REGION" --format='value(metadata.name)' | grep "^$P" || true)" "" "  and its refresh job"
 	expect "$(g compute instances describe "$M4" --zone "$ZONE" --format='value(status)')" TERMINATED "v4 is stopped"
 	expect "$(ip_of "$V3")" "$IP3" "v3 has its address back"
 	must "v3 vault up again" wait_for "the v3 vault" 420 v3alive

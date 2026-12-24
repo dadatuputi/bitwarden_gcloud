@@ -123,13 +123,25 @@ recover() { # recover <unit>; the caller holds the lock
 # reaches the disk or docker's container config.
 SECRETS=${BWGC_RUN:-/run}/bwgc-secrets
 metadata() { curl -sf --max-time 10 -H 'Metadata-Flavor: Google' "http://169.254.169.254/computeMetadata/v1/$1"; }
+token() { # sets tok and proj: the vault account's access token and its project
+	tok=$(metadata instance/service-accounts/default/token | tr -d ' \n' | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p') || tok=
+	proj=$(metadata project/project-id) || proj=
+}
+# The status line on each blocked country's first firewall rule, written by
+# bwgc.sh countries and the weekly Cloud Run job.
+country_status() {
+	token
+	[ -n "$tok" ] && [ -n "$proj" ] || return 0
+	curl -sf --max-time 20 -H "Authorization: Bearer $tok" \
+		"https://compute.googleapis.com/compute/v1/projects/$proj/global/firewalls?fields=items(description)" \
+		| sed -n 's/.*"description": *"\(bwgc [a-z][a-z] [^"]*\)".*/\1/p' || true
+}
 rm_secrets() { for d; do [ ! -d "$d" ] || chmod -R u+w "$d"; rm -rf "$d"; done; }
 fetch_secrets() {
 	fails=${BWGC_RUN:-/run}/bwgc-secrets.fails
 	n=$(cat "$fails" 2>/dev/null || echo 0)
 	[ "$n" -eq 0 ] || [ -d "$SECRETS" ] || sleep $((n < 10 ? n * 30 : 300))
-	tok=$(metadata instance/service-accounts/default/token | tr -d ' \n' | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p') || tok=
-	proj=$(metadata project/project-id) || proj=
+	token
 	resp=
 	if [ -n "$tok" ] && [ -n "$proj" ]; then
 		resp=$(curl -sf --max-time 20 -H "Authorization: Bearer $tok" \
