@@ -24,7 +24,12 @@ v4/bwgc.sh env --instance bwgc --zone ZONE show           # Vaultwarden settings
 v4/bwgc.sh env --instance bwgc --zone ZONE set KEY=VALUE  # change and restart Vaultwarden
 v4/bwgc.sh env --instance bwgc --zone ZONE unset KEY
 v4/bwgc.sh countries --instance bwgc --zone ZONE cn,au     # drop HTTPS from these countries
+v4/bwgc.sh mail --instance bwgc --zone ZONE                # set up mail and prove it with a code
 ```
+
+Passwords, tokens and keys set with `env` go to the Secret Manager secret `bwgc-secrets`, which
+only the vault's service account can read; the host reads it into memory at each vault start.
+Each change leaves one version and destroys the older ones, so it stays in the free six.
 
 Any [Vaultwarden setting](https://github.com/dani-garcia/vaultwarden/blob/main/.env.template)
 works with `env set`. `ALERT_EMAIL` is where the weekly check sends mail, through the same
@@ -58,18 +63,15 @@ satisfied, or pass `--delete-old`.
 ## Country block
 
 ```sh
-v4/bwgc.sh countries --instance bwgc --zone ZONE cn,au    # block
+v4/bwgc.sh countries --instance bwgc --zone ZONE cn,au    # block, or bring the lists up to date
 v4/bwgc.sh countries --instance bwgc --zone ZONE          # show
 v4/bwgc.sh countries --instance bwgc --zone ZONE off      # unblock
 ```
 
-Google's firewall drops HTTPS from those countries before it reaches the instance, so scanners
-there get no reply and cause no billed outbound traffic. Google keeps the address lists current.
-It costs about $0.018 per GB of traffic the rule checks, a few cents a month for a household.
-The rule lives in a firewall policy that is checked before the network's ordinary firewall
-rules, so an older rule that allows port 443 cannot let blocked countries through. Turning it on
-sets that order for the whole network (every instance on it, so any other firewall policy you have
-on it wins over its ordinary rules too); `off` removes the policy and puts the order back.
+Free VPC firewall rules (`bwgc-block-<country>-<n>`, priority 900, ahead of the allow rules at
+1000) drop HTTPS from those countries before it reaches the instance, so scanners there get no
+reply and cause no billed outbound traffic. The ranges come from ipdeny.com's aggregated
+lists, fetched where you run the command, and are recorded on the data disk. The weekly check
+fetches the lists again and mails you when a country has more than 2% new ranges; run the
+same command again to update the rules. One instance per project can use the block.
 
-There is one block per project, for the instance's service account. Installs that share an
-account share the block; for another account, turn it off on the first one.

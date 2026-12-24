@@ -47,7 +47,7 @@ exec)
 run)
 	shift; cmd=
 	while [ $# -gt 0 ]; do
-		case "$1" in *@sha256:*) shift; cmd="$*"; break ;; --env-file) cat "$2" > "$FB/envfile" ;; esac
+		case "$1" in *@sha256:*) shift; cmd="$*"; break ;; --env-file) cat "$2" > "$FB/envfile"; cat "$2" >> "$FB/envfiles" ;; esac
 		shift
 	done
 	case "$cmd" in
@@ -56,6 +56,7 @@ run)
 	"verify "*) [ ! -e "$FB/initial-fails" ] ;;
 	"bwgc backup") echo x > "$MNT/backups/bwgc-20261224.tar.gz"; echo bwgc-20261224.tar.gz ;;
 	"bwgc check") echo "all checks passed" ;;
+	"bwgc mail-test "*) echo "sent ${cmd#bwgc mail-test }" ;;
 	*) echo "docker shim: unknown job $cmd" >&2; exit 1 ;;
 	esac ;;
 esac
@@ -64,6 +65,11 @@ cat > "$T/bin/curl" <<'EOF'
 #!/bin/sh
 case "$*" in
 *--resolve*) [ "$(cat "$FB/health")" = ok ] && printf 200 || printf 502 ;;
+*service-accounts/default/token*) [ ! -e "$FB/sm-down" ] && echo '{"access_token": "ya29.x", "expires_in": 3599}' ;;
+*project/project-id*) echo p ;;
+*secretmanager.googleapis.com*/bwgc-secrets/versions/latest:access*)
+	[ ! -e "$FB/sm-down" ] || exit 22
+	printf '{\n  "name": "x",\n  "payload": {\n    "data": "%s"\n  }\n}\n' "$(printf 'SMTP_PASSWORD=s3 cret\nADMIN_TOKEN=t\n' | base64 | tr -d '\n')" ;;
 *metadata*) exit 22 ;;
 *) exit 7 ;;
 esac
@@ -122,13 +128,26 @@ check "both env files exist" '[ -s "$MNT/bwgc.env" ] && [ -s "$MNT/vaultwarden.e
 check "run.sh start bwgc runs the pinned digest" 'host run.sh start bwgc && called "docker run --rm --name bwgc .* $B1\$"'
 check "run.sh start vaultwarden runs the pinned digest" 'host run.sh start vaultwarden && called "docker run --rm --name vaultwarden .* $V1\$"'
 check "pre again (a restart) succeeds" 'host run.sh pre bwgc && host run.sh pre vaultwarden'
+check "pre vaultwarden puts the secrets from Secret Manager in memory only" '[ "$(cat "$BWGC_RUN/bwgc-secrets.env")" = "$(printf "SMTP_PASSWORD=s3 cret\nADMIN_TOKEN=t")" ] && [ "$(/usr/bin/stat -c %a "$BWGC_RUN/bwgc-secrets.env")" = 600 ] && ! grep -rq s3 "$MNT"'
+check "  and vaultwarden starts with them" 'called "docker run --rm --name vaultwarden .*--env-file $BWGC_RUN/bwgc-secrets.env"'
+rm -f "$BWGC_RUN/bwgc-secrets.env"; touch "$FB/sm-down"
+check "with Secret Manager out of reach, vaultwarden does not start" '! host run.sh pre vaultwarden && grep -q "no secrets yet" "$T/out" && [ ! -e "$BWGC_RUN/bwgc-secrets.env" ]'
+check "  and the next try waits longer" '[ "$(cat "$BWGC_RUN/bwgc-secrets.fails")" = 1 ]'
+rm -f "$FB/sm-down"
+check "  and it starts once Secret Manager answers" 'host run.sh pre vaultwarden && [ -s "$BWGC_RUN/bwgc-secrets.env" ] && [ ! -e "$BWGC_RUN/bwgc-secrets.fails" ]'
+: > "$FB/envfiles"
+check "the mail test sends the code with the vault's mail settings" 'sh -c ". \"$T/lib/lib.sh\"; mail_test 482913" > "$T/out" 2>&1 && grep -qx "sent 482913" "$T/out" && grep -qx "SMTP_PASSWORD=s3 cret" "$FB/envfile" && ! grep -q ADMIN_TOKEN "$FB/envfile"'
 
 check "update.sh with nothing new succeeds" 'run_ update.sh'
 check "it stamps last-update-ok" '[ -n "$(st last-update-ok)" ]'
 check "backup.sh succeeds on the first day" 'run_ backup.sh'
 check "it stamps last-backup-ok" '[ -n "$(st last-backup-ok)" ] && [ -s "$MNT/backups/bwgc-20261224.tar.gz" ]'
 check "it leaves no snapshot behind" '! ls "$MNT/data"/db_*.sqlite3 >/dev/null 2>&1'
-check "check.sh succeeds on a new disk" 'run_ check.sh && grep -q "all checks passed" "$T/out"'
+check "check.sh succeeds on a new disk" 'run_ check.sh && grep -q "all checks passed" "$T/out" && ! called "/fw:ro"'
+check "  with the mail password from Secret Manager and no other secret" 'grep -qx "SMTP_PASSWORD=s3 cret" "$FB/envfile" && ! grep -q ADMIN_TOKEN "$FB/envfile"'
+printf '# countries: cn\n1.0.0.0/24\n' > "$MNT/state/firewall-ranges"
+check "  and it hands the check the country block's ranges when there is one" 'run_ check.sh && called "$MNT/state/firewall-ranges:/fw:ro"'
+rm -f "$MNT/state/firewall-ranges"
 printf '{\n  "signups_allowed": false,\n  "admin_token": "x"\n}\n' > "$MNT/data/config.json"
 check "the check takes the sign-up setting from the admin page, not the vault's other settings" 'run_ check.sh && [ "$(tail -1 "$FB/envfile")" = SIGNUPS_ALLOWED=false ] && ! grep -q admin_token "$FB/envfile"'
 rm -f "$MNT/data/config.json"

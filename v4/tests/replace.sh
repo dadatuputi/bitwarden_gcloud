@@ -95,45 +95,44 @@ case "$1 $2 $3" in
 		*V3CONVERT_MARK*|*ALREADY_CONVERTED*)
 			failing convert && { echo "tar: write error"; exit 1; }
 			printf 'BACKUP /mnt/disks/bwgc/backups/v3-before-v4-x.tar.gz\nDOMAIN vault.example.com\nEMAIL me@example.com\n'
+			echo "SECRETS $(printf 'ADMIN_TOKEN=tok\nSMTP_PASSWORD=p w\n' | base64 | tr -d '\n')"
 			[ ! -s "$G/v3-countries" ] || echo "COUNTRIES $(cat "$G/v3-countries")"; echo CONVERTED ;;
+		*'systemctl restart "$TARGET.service"'*)
+			printf '%s\n' "$in" | sed -n 's/^OP=//p' >> "$G/env-ops-$n"
+			printf '%s\n' "$in" | sed -n 's/^ARGS=//p' | base64 -d >> "$G/env-$n" ;;
 		esac ;;
+	*mail_test*) [ ! -e "$G/mail-fails" ] || { echo "curl: (67) Login denied" >&2; exit 1; }; echo "${c##*mail_test }" | tr -dc 0-9 > "$G/mail-$n" ;;
 	*"systemctl is-active vaultwarden bwgc"*)
 		failing "health $n" && : > "$G/unhealthy-$n"
 		[ -n "$disk" ] && [ ! -e "$G/unhealthy-$n" ] && echo "active active 200" || echo "inactive inactive" ;;
 	*"healthy vaultwarden && healthy bwgc"*|*"curl -sf -o /dev/null http://localhost:80/alive"*)
 		[ -n "$disk" ] && [ ! -e "$G/unhealthy-$n" ] ;;
 	*"compose.sh up"*) echo "$n" >> "$G/compose-up" ;;
+	*firewall-ranges*) cat > "$G/fw-ranges-$n" ;;
 	*bwgc.digest*) echo "ghcr.io/x/y@sha256:1111111111111111111111111111111111111111111111111111111111111111" ;;
 	"sudo cat "*) echo archive ;;
 	*) echo "fake gcloud: unknown command for $n: $c" >&2; exit 1 ;;
 	esac ;;
-"compute firewall-rules describe") exit 0 ;;
-"compute network-firewall-policies describe") [ -e "$G/pol/$4" ] || exit 1
+"compute firewall-rules describe") case "$4" in *-block-*) [ -e "$G/fw/$4" ] ;; *) exit 0 ;; esac ;;
+"compute firewall-rules create"|"compute firewall-rules update")
+	case "$4" in *-block-*) ;; *) exit 0 ;; esac
+	[ ! -e "$G/fw-broken" ] || exit 1; mkdir -p "$G/fw"
+	[ "$3" = update ] || printf '%s %s %s %s\n' "$(arg --direction "$@")" "$(arg --action "$@")" "$(arg --rules "$@")" "$(arg --priority "$@")" > "$G/fw/$4.head"
+	printf '%s\n%s\n' "$(arg --target-service-accounts "$@")" "$(arg --source-ranges "$@")" > "$G/fw/$4" ;;
+"compute firewall-rules delete") rm -f "$G/fw/$4" "$G/fw/$4.head" ;;
+"compute firewall-rules list")
 	case "$(arg --format "$@")" in
-	*associations*name*) sed "s#.*/#$4-#" "$G/pol/$4.assoc" 2>/dev/null | paste -sd';' ;;
-	*attachmentTarget*) paste -sd';' "$G/pol/$4.assoc" 2>/dev/null || true ;;
-	*) cat "$G/pol/$4" ;;
+	*targetServiceAccounts*) for f in "$G"/fw/*; do case "$f" in *.head|*'*') ;; *) sed -n 1p "$f" ;; esac; done ;;
+	*) for f in "$G"/fw/*; do case "$f" in *.head|*'*') ;; *) basename "$f" ;; esac; done ;;
 	esac ;;
-"compute network-firewall-policies create") [ ! -e "$G/fw-broken" ] || exit 1; mkdir -p "$G/pol"; arg --description "$@" > "$G/pol/$4" ;;
-"compute network-firewall-policies delete") rm -f "$G/pol/$4" ;;
-"compute network-firewall-policies associations")
-	p=$(arg --firewall-policy "$@")
-	case "$4" in
-	create) echo "https://x/global/networks/$(arg --network "$@")" >> "$G/pol/$p.assoc" ;;
-	delete) rm -f "$G/pol/$p.assoc" ;;
-	esac ;;
-"compute networks describe") cat "$G/order-$4" 2>/dev/null || echo AFTER_CLASSIC_FIREWALL ;;
-"compute networks update") arg --network-firewall-policy-enforcement-order "$@" > "$G/order-$4" ;;
-"compute network-firewall-policies rules")
-	p=$(arg --firewall-policy "$@"); r=$G/pol/$p.rule-$5
-	case "$4" in
-	describe) [ -e "$r" ] || exit 1
-		case "$(arg --format "$@")" in "") ;; *targetServiceAccounts*) sed -n 's/^head .* //p' "$r" ;; *) sed -n 's/^codes //p' "$r" ;; esac ;;
-	create) [ ! -e "$r" ] || exit 1
-		printf 'head %s %s %s %s\ncodes %s\n' "$(arg --direction "$@")" "$(arg --action "$@")" "$(arg --layer4-configs "$@")" "$(arg --target-service-accounts "$@")" "$(arg --src-region-codes "$@")" > "$r" ;;
-	update) [ -e "$r" ] || exit 1; sed -i "s/^codes .*/codes $(arg --src-region-codes "$@")/; s/^\(head .*\) [^ ]*\$/\1 $(arg --target-service-accounts "$@")/" "$r" ;;
-	delete) rm -f "$r" ;;
-	esac ;;
+"services list "*) echo secretmanager.googleapis.com ;;
+"secrets describe "*) [ -d "$G/sec/$3" ] ;;
+"secrets create "*) mkdir -p "$G/sec/$3"; cat > "$G/sec/$3/1" ;;
+"secrets add-iam-policy-binding "*) arg --member "$@" > "$G/sec/$3.reader" ;;
+"secrets versions access") s=$G/sec/$(arg --secret "$@"); cat "$s/$(ls "$s" | grep -vx '.*\.gone' | sort -n | tail -1)" ;;
+"secrets versions add") s=$G/sec/$4; failing "secret add" && exit 1; n=$(ls "$s" | grep -c .); cat > "$s/$((n + 1))" ;;
+"secrets versions list") ls "$G/sec/$4" | grep -vx '.*\.gone' | sort -rn ;;
+"secrets versions destroy") s=$G/sec/$(arg --secret "$@"); mv "$s/$4" "$s/$4.gone" ;;
 "iam service-accounts describe"|"storage buckets describe") exit 0 ;;
 "storage buckets add-iam-policy-binding") exit 0 ;;
 *) echo "fake gcloud: unhandled: $*" >&2; exit 1 ;;
@@ -175,6 +174,11 @@ check "v4 has the disk and the address" 'serves v4'
 check "v3 is stopped without them" 'quiet v3 && [ -d "$G/i/v3" ]'
 check "tags are not repeated" '[ "$(st v4 tags)" = "bwgc;http-server" ]'
 check "it says how to roll back" 'grep -q "rollback --instance v4 --to v3" "$T/out"'
+S=$G/sec/bwgc-secrets
+check "v3's passwords and tokens go to Secret Manager" '[ "$(grep -c . "$S/2")" = 3 ] && grep -qx "SMTP_PASSWORD=p w" "$S/2" && grep -qx ADMIN_TOKEN=tok "$S/2"'
+check "  with one version left to read" '[ -e "$S/1.gone" ] && [ "$(ls "$S" | grep -vc gone)" = 1 ]'
+check "  that only the vault's service account may read" '[ "$(cat "$S.reader")" = "serviceAccount:bwgc-vault@p.iam.gserviceaccount.com" ]'
+check "  and not in the instance's settings" '! grep -q "tok\|p w" "$G/i/v4/settings"'
 
 for step in "stop v3" "detach-disk v3" "delete-access-config v3" "create v4" "health v4"; do
 	world "$(echo "$step" | tr ' ' -)"
@@ -229,40 +233,63 @@ rm -f "$G/failed"
 # shellcheck disable=SC2086
 check "upgrade-os succeeds" 'run upgrade-os --instance v4 --name v4b $COMMON && serves v4b && quiet v4'
 
-# --- country block in Google's firewall ---------------------------------------------------
+# --- country block in VPC firewall rules --------------------------------------------------
+Z=$T/zones; mkdir -p "$Z"; export BWGC_CB_URL="file://$Z"
+printf '1.0.0.0/24\r\n2.0.0.0/16\r\n' > "$Z/cn-aggregated.zone"
+printf '3.0.0.0/8\n' > "$Z/au-aggregated.zone"
+awk 'BEGIN { for (i = 0; i < 4500; i++) printf "10.%d.%d.0/24\n", int(i / 256), i % 256 }' > "$Z/ru-aggregated.zone"
 world fw
 inst v4 RUNNING v3data 203.0.113.7 "bwgc"; echo "TAG='bwgc'" > "$G/i/v4/settings"
-R=$G/pol/bwgc-countries.rule-900
+F=$G/fw
 # shellcheck disable=SC2086
-check "countries writes a deny rule for HTTPS from those countries" 'run countries --instance v4 $COMMON cn,AU && [ "$(sed -n 1p "$R")" = "head INGRESS deny tcp:443 sa@p.iam.gserviceaccount.com" ] && [ "$(sed -n 2p "$R")" = "codes CN,AU" ]'
-check "  in a policy on the instance's network, checked before the VPC rules" '[ "$(cat "$G/pol/bwgc-countries.assoc")" = "https://x/global/networks/default" ] && [ "$(cat "$G/order-default")" = BEFORE_CLASSIC_FIREWALL ]'
+check "countries writes deny rules for HTTPS from those countries" 'run countries --instance v4 $COMMON cn,AU && [ "$(cat "$F/bwgc-block-cn-1.head")" = "INGRESS deny tcp:443 900" ] && [ "$(sed -n 1p "$F/bwgc-block-cn-1")" = sa@p.iam.gserviceaccount.com ] && [ "$(sed -n 2p "$F/bwgc-block-cn-1")" = "1.0.0.0/24,2.0.0.0/16" ] && [ "$(sed -n 2p "$F/bwgc-block-au-1")" = 3.0.0.0/8 ]'
+check "  and records the ranges on the instance for the weekly check" '[ "$(sed -n 1p "$G/fw-ranges-v4")" = "# countries: cn au" ] && [ "$(wc -l < "$G/fw-ranges-v4")" = 4 ]'
 # shellcheck disable=SC2086
-check "changing the countries updates the rule and nothing else" 'run countries --instance v4 $COMMON "cn ru" && [ "$(sed -n 2p "$R")" = "codes CN,RU" ] && [ "$(wc -l < "$G/pol/bwgc-countries.assoc")" = 1 ]'
+check "a long list is split over rules of 4000 ranges" 'run countries --instance v4 $COMMON "cn ru" && [ "$(sed -n 2p "$F/bwgc-block-ru-1" | tr , "\n" | wc -l)" = 4000 ] && [ "$(sed -n 2p "$F/bwgc-block-ru-2" | tr , "\n" | wc -l)" = 500 ]'
+check "  and a country left out loses its rules" '[ ! -e "$F/bwgc-block-au-1" ] && [ -e "$F/bwgc-block-cn-1" ]'
 # shellcheck disable=SC2086
-check "countries with no list shows them" 'run countries --instance v4 $COMMON && grep -qx "CN,RU" "$T/out"'
+check "countries with no list shows them" 'run countries --instance v4 $COMMON && grep -qx "cn,ru" "$T/out"'
 # shellcheck disable=SC2086
-check "a code that is not two letters changes nothing" '! run countries --instance v4 $COMMON cn,xyz && [ "$(sed -n 2p "$R")" = "codes CN,RU" ]'
+check "a code that is not two letters changes nothing" '! run countries --instance v4 $COMMON cn,xyz && [ -e "$F/bwgc-block-ru-2" ]'
 # shellcheck disable=SC2086
-check "the block serves one service account: another instance's is refused" 'inst v4b RUNNING d2 203.0.113.8 "bwgc" && echo "TAG='"'bwgc'"'" > "$G/i/v4b/settings" && echo other@p.iam.gserviceaccount.com > "$G/i/v4b/sa" && ! run countries --instance v4b $COMMON cn && grep -q "one per project" "$T/out" && [ "$(sed -n 2p "$R")" = "codes CN,RU" ]'
+check "a country whose list cannot be fetched changes nothing" '! run countries --instance v4 $COMMON cn,zz && grep -q "could not fetch" "$T/out" && [ -e "$F/bwgc-block-ru-2" ]'
 # shellcheck disable=SC2086
-check "countries off removes the rule, the policy and its association" 'run countries --instance v4 $COMMON off && [ ! -e "$R" ] && [ ! -e "$G/pol/bwgc-countries" ] && [ ! -e "$G/pol/bwgc-countries.assoc" ]'
-check "  and puts the network's rule order back" '[ "$(cat "$G/order-default")" = AFTER_CLASSIC_FIREWALL ]'
+check "the block serves one instance: another one is refused" 'inst v4b RUNNING d2 203.0.113.8 "bwgc" && echo "TAG='"'bwgc'"'" > "$G/i/v4b/settings" && echo other@p.iam.gserviceaccount.com > "$G/i/v4b/sa" && ! run countries --instance v4b $COMMON cn && grep -q "one instance per project" "$T/out" && [ "$(sed -n 1p "$F/bwgc-block-cn-1")" = sa@p.iam.gserviceaccount.com ]'
 # shellcheck disable=SC2086
-check "then another instance may use it" 'run countries --instance v4b $COMMON cn && grep -q other@ "$R"'
+check "countries off removes every block rule" 'run countries --instance v4 $COMMON off && [ -z "$(ls "$F")" ] && [ "$(cat "$G/fw-ranges-v4")" = "# countries: " ]'
+# shellcheck disable=SC2086
+check "then another instance may use it" 'run countries --instance v4b $COMMON cn && grep -q other@ "$F/bwgc-block-cn-1"'
 
 world fwmig
 echo "CN AU" > "$G/v3-countries"
 # shellcheck disable=SC2086
-check "migrate leaves v3's paid-in-v4 country block off" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && [ ! -e "$G/pol/bwgc-countries" ] && [ ! -e "$G/order-default" ]'
-check "  and prints the countries, the cost and the command" 'grep -q "v3 blocked HTTPS from CN AU" "$T/out" && grep -q "0.018 per GB" "$T/out" && grep -q "countries --instance v4 --zone us-east1-b CN,AU" "$T/out"'
+check "migrate carries v3's country block over" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && [ -e "$G/fw/bwgc-block-cn-1" ] && [ -e "$G/fw/bwgc-block-au-1" ]'
 # shellcheck disable=SC2086
-check "rollback to v3 removes a country block v4 turned on" 'run countries --instance v4 $COMMON cn && run rollback --instance v4 --to v3 $COMMON && serves v3 && [ ! -e "$G/pol/bwgc-countries" ] && [ ! -e "$G/pol/bwgc-countries.rule-900" ]'
-check "  and puts the network's rule order back" '[ "$(cat "$G/order-default")" = AFTER_CLASSIC_FIREWALL ]'
-world fwown
-inst v4 RUNNING d4 203.0.113.9 "bwgc" && echo "TAG='bwgc'" > "$G/i/v4/settings"
-echo BEFORE_CLASSIC_FIREWALL > "$G/order-default"
+check "rollback to v3 removes v4's block rules" 'run rollback --instance v4 --to v3 $COMMON && serves v3 && [ -z "$(ls "$G/fw")" ]'
+world fwbroken
+echo "CN" > "$G/v3-countries"; : > "$G/fw-broken"
 # shellcheck disable=SC2086
-check "a network that already checked policies first keeps that order after off" 'run countries --instance v4 $COMMON cn && run countries --instance v4 $COMMON off && [ "$(cat "$G/order-default")" = BEFORE_CLASSIC_FIREWALL ] && ! grep -q "networks update" "$G/calls"'
+check "a block that fails to carry over still migrates, with a warning" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && grep -q "did not carry over" "$T/out"'
+unset BWGC_CB_URL
+
+# --- mail setup ----------------------------------------------------------------------------
+mkdir -p "$T/od"; printf '#!/bin/sh\necho " 1000482913"\n' > "$T/od/od"; chmod +x "$T/od/od"
+mail() { # mail <answers>: bwgc.sh mail on a terminal
+	s=0; ( cd "$G/run" && printf "$1" | PATH="$T/od:$PATH" script -qec "sh '$T/bwgc.sh' mail --instance v4 $COMMON" /dev/null ) > "$T/out" 2>&1 || s=$?
+	return "$s"
+}
+world mail
+inst v4 RUNNING v3data 203.0.113.7 "bwgc"; echo "TAG='bwgc'" > "$G/i/v4/settings"; echo "EMAIL='me@example.com'" >> "$G/i/v4/settings"
+mkdir -p "$G/sec/bwgc-secrets"; echo "# x" > "$G/sec/bwgc-secrets/1"
+check "mail asks for the settings and stops at the right code" 'mail "smtp.example.com\n\n\nme@example.com\np w\n\n\n482913\n" && grep -q "Mail works" "$T/out"'
+check "  the password goes to Secret Manager, not the instance" 'grep -qx "SMTP_PASSWORD=p w" "$G/sec/bwgc-secrets/2" && ! grep -q "p w" "$G/env-v4"'
+check "  the rest to the vault's settings" '[ "$(sort "$G/env-v4" | tr "\n" " ")" = "ALERT_EMAIL=me@example.com SMTP_FROM=me@example.com SMTP_HOST=smtp.example.com SMTP_PORT=587 SMTP_SECURITY=starttls SMTP_USERNAME=me@example.com " ]'
+check "  and the code went out through the vault" '[ "$(cat "$G/mail-v4")" = 482913 ]'
+check "a wrong code asks again" 'mail "smtp.example.com\n465\n\n\n\nme@example.com\n111111\n482913\n" && grep -q "not the code" "$T/out" && grep -q "Mail works" "$T/out" && grep -qx SMTP_SECURITY=force_tls "$G/env-v4"'
+check "  with no user name, none is kept" 'grep -qx unset "$G/env-ops-v4" && ! grep -q "^SMTP_PASSWORD=" "$G/sec/bwgc-secrets/$(ls "$G/sec/bwgc-secrets" | grep -v gone | sort -n | tail -1)"'
+: > "$G/mail-fails"
+check "a send that fails says so and can stop" '! mail "smtp.example.com\n\n\n\n\nme@example.com\nq\n" && grep -q "could not send" "$T/out" && grep -q "Login denied" "$T/out"'
+check "mail needs a terminal" '! ( cd "$G/run" && sh "$T/bwgc.sh" mail --instance v4 $COMMON < /dev/null ) > "$T/out" 2>&1 && grep -q "in a terminal" "$T/out"'
 
 check "gcloud accepts every call made here" '"$V4"/tests/gcloud-parse.sh check "$T/calls" > "$T/out" 2>&1'
 check "  and every call written in v4" '"$V4"/tests/gcloud-parse.sh audit "$V4"/bwgc.sh "$V4"/host/*.sh "$V4"/tests/gce/*.sh "$V4"/tests/gce/*.md "$V4"/docs/*.md "$V4"/README.md "$V4"/../.github/workflows/v4.yml > "$T/out" 2>&1'

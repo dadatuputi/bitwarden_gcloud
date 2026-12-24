@@ -47,6 +47,7 @@ pre() {
 			"SIGNUPS_ALLOWED=true" \
 			"SHOW_PASSWORD_HINT=false" \
 			"LOG_LEVEL=warn"
+		fetch_secrets || die "no secrets yet; systemd tries again"
 		if [ -z "$(digest_of vaultwarden)" ]; then
 			sh /var/lib/bwgc/update.sh --bootstrap
 		fi
@@ -69,7 +70,7 @@ start() {
 		--env-file "$MOUNT/$unit.env"
 	case "$unit" in
 	vaultwarden)
-		exec docker run "$@" --memory 320m --pids-limit 200 \
+		exec docker run "$@" --env-file "$SECRETS_ENV" --memory 320m --pids-limit 200 \
 			-e ROCKET_PORT=8080 -e IP_HEADER=X-Real-IP \
 			-v "$DATA:/data" "$image" ;;
 	bwgc)

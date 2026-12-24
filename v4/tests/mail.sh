@@ -65,5 +65,11 @@ check "a certificate the image does not trust delivers nothing" '[ "$(count 1802
 alert off starttls.mail.test -e SMTP_PASSWORD="$PW"
 check "no TLS with a login sends nothing" '[ "$(count 18025)" = 1 ] && grep -q "would send the mail login in clear" "$T/out"'
 
+docker run --rm --network "$P" --user 1000:1000 --read-only --cap-drop ALL --tmpfs /tmp \
+	-v "$T/ca.pem:/ca.pem:ro" -e CURL_CA_BUNDLE=/ca.pem -e DOMAIN=vault.test \
+	-e SMTP_HOST=tls.mail.test -e SMTP_PORT=1025 -e SMTP_SECURITY=force_tls -e SMTP_FROM=vault@example.test \
+	-e SMTP_USERNAME=alerts -e SMTP_PASSWORD="$PW" -e ALERT_EMAIL=me@example.test "$IMG" bwgc mail-test 482913 > "$T/out" 2>&1 || true
+check "mail-test delivers its code with the vault's settings" '[ "$(count 18026)" = 2 ] && curl -s --noproxy "*" "http://127.0.0.1:18026/api/v1/messages" | grep -q "The code is 482913"'
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

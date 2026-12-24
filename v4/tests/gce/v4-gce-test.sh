@@ -117,20 +117,9 @@ cleanup() {
 	for f in $(g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
 		del "firewall rule" "$f" compute firewall-rules delete "$f"
 	done
-	pol=$P-countries
-	if g compute network-firewall-policies describe "$pol" --global >/dev/null 2>&1; then
-		[ -n "${ORDER0:-}" ] || ORDER0=$(g compute network-firewall-policies describe "$pol" --global --format='value(description)' | sed -n 's/.*order before: \([A-Z_]*\).*/\1/p')
-		for a in $(g compute network-firewall-policies describe "$pol" --global --format='value(associations[].name)' 2>/dev/null | tr ';' ' '); do
-			del "policy association" "$a" compute network-firewall-policies associations delete --name "$a" --firewall-policy "$pol" --global-firewall-policy
-		done
-		del "firewall policy" "$pol" compute network-firewall-policies delete "$pol" --global
-	fi
-	# The network is not this run's, so only its order goes back, to what the run found.
-	if [ -n "${ORDER0:-}" ] && [ "$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)' 2>/dev/null)" != "$ORDER0" ]; then
-		echo "putting network default's firewall order back to $ORDER0"
-		g compute networks update default --network-firewall-policy-enforcement-order "$ORDER0" >/dev/null 2>&1 \
-			|| ORDERLEFT="the firewall order of network default (was $ORDER0)"
-	fi
+	for x in $({ g secrets list --format='value(name.basename())' 2>/dev/null | grep "^$P" || true; }); do
+		del secret "$x" secrets delete "$x"
+	done
 	for u in $(g monitoring policies list --filter="displayName~$P" --format='value(name)' 2>/dev/null); do
 		del "alert policy" "$u" monitoring policies delete "$u"
 	done
@@ -151,18 +140,16 @@ cleanup() {
 		g compute disks list --filter="name~^$P" --format='value(name)' 2>/dev/null
 		g compute addresses list --filter="name~^$P" --format='value(name)' 2>/dev/null
 		g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null
-		g compute network-firewall-policies list --global --filter="name~^$P" --format='value(name)' 2>/dev/null
+		{ g secrets list --format='value(name.basename())' 2>/dev/null | grep "^$P" || true; }
 		g monitoring policies list --filter="displayName~$P" --format='value(name)' 2>/dev/null
 		g monitoring uptime list-configs --filter="displayName~$P" --format='value(name)' 2>/dev/null
 		echo "${DNSLEFT:-}"
-		echo "${ORDERLEFT:-}"
 	)
 	left=$(printf '%s\n' "$left" | grep . || true)
 	if [ -n "$left" ]; then echo "LEFT BEHIND: $left" >&2; FAILED=$((FAILED + 1)); else echo "nothing left behind"; fi
 }
 if [ -n "$CLEAN_ID" ]; then cleanup; [ "$FAILED" -eq 0 ]; exit; fi
 CH0=$(g beta monitoring channels list --filter='displayName="bwgc alerts"' --format='value(name)' 2>/dev/null | tr '\n' ' ' || true)
-ORDER0=$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)' 2>/dev/null || true)
 
 JOURNAL='sudo journalctl -b --no-pager -n 400 -u vaultwarden -u bwgc -u bwgc-update -u bwgc-backup -u bwgc-check -u bwgc-firewall -u cloud-init -u cloud-final; sudo docker ps -a; sudo ls -la /mnt/disks/bwgc/state'
 save_logs() { # instance logs into ./v4-gce-logs-<id>, before cleanup deletes them
@@ -378,6 +365,18 @@ echo del \$(curl -s -o /dev/null -w %{http_code} -X DELETE -H \"Authorization: B
 	expect "$(field get)" 403 "the instance cannot read backups"
 	expect "$(field list)" 403 "the instance cannot list backups"
 	expect "$(field del)" 403 "the instance cannot delete backups"
+	SM=https://secretmanager.googleapis.com/v1/projects/$PROJECT
+	out=$(on4 "$I" "set +e; tok=\$(curl -s -H Metadata-Flavor:Google http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token | sed -n 's/.*\"access_token\":\"\\([^\"]*\\)\".*/\\1/p')
+echo read \$(curl -s -o /dev/null -w %{http_code} -H \"Authorization: Bearer \$tok\" '$SM/secrets/$P-secrets/versions/latest:access')
+echo list \$(curl -s -o /dev/null -w %{http_code} -H \"Authorization: Bearer \$tok\" '$SM/secrets')
+echo add \$(curl -s -o /dev/null -w %{http_code} -X POST -H \"Authorization: Bearer \$tok\" -H 'Content-Type: application/json' -d '{\"payload\":{\"data\":\"eA==\"}}' '$SM/secrets/$P-secrets:addVersion')
+echo compute \$(curl -s -o /dev/null -w %{http_code} -H \"Authorization: Bearer \$tok\" 'https://compute.googleapis.com/compute/v1/projects/$PROJECT/zones/$ZONE/instances')")
+	expect "$(field read)" 200 "the instance can read its own secret"
+	expect "$(field list)" 403 "  but cannot list secrets"
+	expect "$(field add)" 403 "  or change its secret"
+	expect "$(field compute)" 403 "  and the cloud-platform scope gives it nothing beyond its two grants"
+	if on4 "$I" 'sudo grep -rqs SMTP_PASSWORD /mnt/disks/bwgc /var/lib/bwgc'; then fail "no secret on the disks"; else pass "no secret on the disks"; fi
+	expect "$(on4 "$I" 'sudo stat -c %a /run/bwgc-secrets.env')" 600 "the secrets file in memory is readable by root only"
 
 	say "Restore"
 	r=$(printf '%s\n' "$REGISTER" | on4 "$I" "sudo docker exec -i vaultwarden sh -s $E2 623456 http://localhost:8080")
@@ -439,16 +438,19 @@ EOF
 	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
 	expect "$out" "bwgc check: all good" "then the check finds nothing wrong"
 
-	say "Country block in Google's firewall"
+	say "Country block in VPC firewall rules"
 	here=$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^loc=//p')
 	if try "bwgc.sh countries blocks this machine's country (${here:-unknown})" B countries --instance "$I" "${here:-XX}"; then
+		cc=$(printf '%s' "$here" | tr A-Z a-z)
+		expect_in "$(g compute firewall-rules list --filter="name~^$P-block-$cc-" --format='value(name)')" "$P-block-$cc-1" "  as deny rules named for the country"
 		try "HTTPS from a blocked country gets no answer" wait_for "HTTPS from here to be dropped" 180 blocked4 "$IP" || true
 		expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "port 80 still answers, for Let's Encrypt"
+		expect_in "$(on4 "$I" 'sudo head -1 /mnt/disks/bwgc/state/firewall-ranges')" "# countries: $cc" "the instance records the ranges"
+		out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
+		expect "$out" "bwgc check: all good" "  and the weekly check finds them current"
 	fi
-	try "bwgc.sh countries off" B countries --instance "$I" off \
-		|| g compute network-firewall-policies rules delete 900 --firewall-policy "$P-countries" --global-firewall-policy >/dev/null 2>&1 || true
-	expect "$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)')" "$ORDER0" "  which puts the network's rule order back"
-	if g compute network-firewall-policies describe "$P-countries" --global >/dev/null 2>&1; then fail "  and removes the policy"; else pass "  and removes the policy"; fi
+	try "bwgc.sh countries off" B countries --instance "$I" off || true
+	expect "$(g compute firewall-rules list --filter="name~^$P-block-" --format='value(name)')" "" "  which removes every block rule"
 	try "served again with no country blocked" wait_for "the vault" 180 alive4 "$IP" || true
 }
 
@@ -512,15 +514,15 @@ migrate() {
 	out=$(printf '%s\n' "$PRELOGIN" | on4 "$M4" "sudo docker exec -i vaultwarden sh -s $E3 http://localhost:8080")
 	expect_in "$out" 634567 "migrated: the account is there"
 	expect "$(on4 "$M4" 'sudo cat /mnt/disks/bwgc/data/attachments/v4test/marker')" "$ID" "migrated: the attachment is there"
-	expect "$(on4 "$M4" 'sudo grep ^SMTP_PASSWORD= /mnt/disks/bwgc/vaultwarden.env')" "SMTP_PASSWORD=$SMTP_PW" "migrated: the awkward password is byte for byte"
+	expect "$(g secrets versions access latest --secret "$P-secrets" | sed -n 's/^SMTP_PASSWORD=//p')" "$SMTP_PW" "migrated: the awkward password is in Secret Manager byte for byte"
+	expect "$(on4 "$M4" 'sudo grep -c ^SMTP_PASSWORD= /mnt/disks/bwgc/vaultwarden.env')" 0 "  and not on the disk"
 	expect "$(on4 "$M4" 'sudo docker exec vaultwarden printenv SMTP_PASSWORD')" "$SMTP_PW" "migrated: vaultwarden sees the same password"
 	expect "$(on4 "$M4" 'sudo grep ^DOMAIN= /mnt/disks/bwgc/bwgc.env')" "DOMAIN=$DOMAIN" "migrated: the domain carried over"
 
 	say "Rollback to v3"
 	try "a country block on the migrated vault (AQ)" B countries --instance "$M4" AQ || true
 	must "bwgc.sh rollback" B rollback --instance "$M4" --to "$V3"
-	if g compute network-firewall-policies describe "$P-countries" --global >/dev/null 2>&1; then fail "rollback removes the v4 country block"; else pass "rollback removes the v4 country block"; fi
-	expect "$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)')" "$ORDER0" "  and puts the network's rule order back"
+	expect "$(g compute firewall-rules list --filter="name~^$P-block-" --format='value(name)')" "" "rollback removes the v4 country block"
 	expect "$(g compute instances describe "$M4" --zone "$ZONE" --format='value(status)')" TERMINATED "v4 is stopped"
 	expect "$(ip_of "$V3")" "$IP3" "v3 has its address back"
 	must "v3 vault up again" wait_for "the v3 vault" 420 v3alive

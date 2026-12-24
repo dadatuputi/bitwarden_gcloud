@@ -3,7 +3,7 @@
 Not released. Nothing here is published under a tag that existing installs follow.
 
 v4 runs Vaultwarden on a Container-Optimized OS e2-micro with two containers and no
-compose, Watchtower, fail2ban or privileged containers (the country block is an opt-in Google firewall rule):
+compose, Watchtower, fail2ban or privileged containers (the country block is opt-in VPC firewall rules):
 
 - `vaultwarden`: the upstream image, pinned by digest.
 - `bwgc`: stock Caddy plus the backup, check and image-verification jobs.
@@ -29,16 +29,37 @@ Guides: [install](docs/install.md), [run](docs/operations.md),
 
 ## Cost
 
-Google's [free tier](https://cloud.google.com/free/docs/free-cloud-features#compute) covers the
-defaults in us-west1, us-central1 and us-east1: the e2-micro, its 10 GB boot disk and the 15 GB
-data disk (30 GB free), backups up to 5 GB, the uptime check, and 1 GB of outbound traffic a
-month (not to China or Australia). Two things can bill:
+Everything v4 uses is inside Google's free allowance for one vault in us-west1, us-central1 or
+us-east1 (checked 2026-12-24; the free tier is per billing account, so other projects on the
+same account share it):
 
-- the external IPv4 address. Google's [price list](https://cloud.google.com/vpc/network-pricing#ipaddress)
-  charges static and ephemeral addresses in use alike, about $3.65 a month, though v3 owners
-  have seen $0 for theirs. A reserved address that no instance uses costs more: delete it
-  when you delete the vault.
-- the country block, opt-in, a few cents a month.
+| Feature | What v4 uses | Free allowance | Source |
+| --- | --- | --- | --- |
+| e2-micro instance | one, all month | one e2-micro's hours a month in those three regions | [Free Tier: Compute Engine](https://cloud.google.com/free/docs/free-cloud-features#compute) |
+| Standard persistent disk | 10 GB boot + 15 GB data | 30 GB-months | same |
+| Outbound traffic | vault traffic for a household | 1 GB a month from North America, not to China or Australia; inbound is free | same; [VPC pricing](https://cloud.google.com/vpc/network-pricing) |
+| External IPv4 address | one static address on the instance | 744 hours a month (SKU C054-7F72-A02E in the Cloud Billing catalog); the VPC pricing page says one hour | [VPC pricing: IP addresses](https://cloud.google.com/vpc/network-pricing#ipaddress), Cloud Billing catalog |
+| Cloud Storage | backups, about 90 days kept | 5 GB-months, 5,000 Class A and 50,000 Class B operations, in us-east1, us-west1 or us-central1; transfer within the region is free | [Free Tier: Cloud Storage](https://cloud.google.com/free/docs/free-cloud-features#storage), [Storage pricing](https://cloud.google.com/storage/pricing#network-buckets) |
+| Secret Manager | one secret, one active version, read at each vault start | 6 active versions and 10,000 reads a month | [Free Tier: Secret Manager](https://cloud.google.com/free/docs/free-cloud-features#secret-manager), [pricing](https://cloud.google.com/secret-manager/pricing) |
+| Uptime check | every 15 minutes from 3 regions, about 9,000 runs a month | 1 million runs a project; alerts on uptime metrics are not charged | [Observability pricing](https://cloud.google.com/products/observability/pricing) |
+| VPC firewall rules | the allow rules, and the country block's deny rules | free | [Firewall pricing](https://cloud.google.com/firewall/pricing) |
+| IAP TCP forwarding (ssh) | the operator's ssh | no charge | [IAP pricing](https://cloud.google.com/iap/pricing) |
+| IAM, service account | one account, two grants | free | [IAM pricing](https://cloud.google.com/iam/pricing) |
+| Cloud Shell | where bwgc.sh runs | free | [Free Tier: Cloud Shell](https://cloud.google.com/free/docs/free-cloud-features) |
+
+OS Login, Shielded VM and the Container-Optimized OS image have no price of their own on
+Google's pages; they are settings of the instance and image above, with no SKU found.
+
+What goes past the allowance:
+
+- After `migrate` or `upgrade-os` the old instance stays stopped, with its boot disk, until
+  you delete it. That disk counts against the 30 GB: a 10 GB one puts you 5 GB over.
+- A second VM on the billing account uses up the instance and address hours, so the few
+  minutes both run during `upgrade-os` come out of the same allowance.
+- A static address attached to nothing bills at a higher rate: delete it when you delete the
+  vault. A Spot VM's address has no free tier.
+- More than 5 GB of backups (the weekly check warns at 4 GB), or more than 1 GB of outbound
+  traffic a month.
 
 ## Use
 
@@ -50,8 +71,13 @@ v4/bwgc.sh migrate --instance OLD --zone ZONE      # v3 on a data disk to v4
 v4/bwgc.sh rollback --instance NEW --to OLD --zone ZONE
 v4/bwgc.sh restore --instance NAME --from gs://BUCKET/OBJECT --zone ZONE
 v4/bwgc.sh upgrade-os --instance NAME --zone ZONE
-v4/bwgc.sh env --instance NAME --zone ZONE set SMTP_HOST=smtp.example.com
+v4/bwgc.sh mail --instance NAME --zone ZONE        # set up mail, prove it with a code
+v4/bwgc.sh env --instance NAME --zone ZONE set SIGNUPS_ALLOWED=false
 ```
+
+Passwords, tokens and keys (`*TOKEN*`, `*PASSWORD*`, `*KEY*`, `*SECRET*`) set with `env` go
+to one Secret Manager secret that only the vault's service account can read. The host reads
+it into memory at each vault start; it is never written to the disk.
 
 A v3 install that keeps the vault on its boot disk runs `utilities/migrate-to-data-disk.sh`
 first. The Cloudflare tunnel and fail2ban do not carry over; the country block moves to Google's firewall.
@@ -63,13 +89,16 @@ v4/bwgc.sh countries --instance NAME --zone ZONE cn,ru
 v4/bwgc.sh countries --instance NAME --zone ZONE off
 ```
 
-A rule in Google's firewall drops HTTPS from those countries before it reaches the instance,
-so the vault sends nothing back: no certificate, and no outbound traffic billed outside the
-free tier (which excludes China and Australia). Google keeps the country address lists. Port
-80 stays open so Let's Encrypt can always validate; it only redirects to HTTPS. The rule uses
-Cloud NGFW geolocation, billed at about $0.018 per GB of traffic it checks, which for one
-household vault is a few cents a month. Because it is not free, `migrate` leaves it off and
-prints a v3 install's `COUNTRIES` with the command that turns it on.
+VPC firewall rules (free) drop HTTPS from those countries before it reaches the instance, so
+the vault sends nothing back: no certificate, and no outbound traffic to China or Australia,
+which the free tier excludes. Port 80 stays open so Let's Encrypt can always validate; it only
+redirects to HTTPS. The address lists are [ipdeny.com](https://www.ipdeny.com/ipblocks/)'s
+aggregated country zones, at most 4,000 ranges per rule (Google allows 5,000). `migrate`
+carries a v3 install's `COUNTRIES` over.
+
+The lists change. The weekly check compares the ranges in the rules with ipdeny's current
+lists and mails you when more than 2% of a country's ranges are missing; running the same
+`countries` command again brings the rules up to date.
 
 ## No fail2ban in v4.0
 

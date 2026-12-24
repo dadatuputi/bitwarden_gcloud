@@ -13,7 +13,7 @@ P=bwgc-e2e
 export CLOUDSDK_CORE_PROJECT=$P   # this shell only; the default project is unchanged
 gcloud services enable compute.googleapis.com iap.googleapis.com oslogin.googleapis.com \
   storage.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com \
-  monitoring.googleapis.com
+  monitoring.googleapis.com secretmanager.googleapis.com
 gcloud iam service-accounts create v4-gce-ci --display-name "v4 Google Cloud test (GitHub Actions)"
 gcloud iam service-accounts create v4-gce-inst --display-name "v4 Google Cloud test instances (no project roles)"
 sleep 30   # new accounts take a moment to appear in IAM
@@ -36,6 +36,16 @@ expression: >-
 EOF
 gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role roles/storage.admin \
   --condition-from-file "${TMPDIR:-/tmp}/bwgctest-v4-buckets.yaml" --format none
+# Secrets: only those named bwgctest-v4-*.
+N=$(gcloud projects describe $P --format 'value(projectNumber)')
+cat > "${TMPDIR:-/tmp}/bwgctest-v4-secrets.yaml" <<EOF
+title: bwgctest-v4 secrets only
+expression: >-
+  !(resource.type in ['secretmanager.googleapis.com/Secret', 'secretmanager.googleapis.com/SecretVersion'])
+  || resource.name.startsWith('projects/$N/secrets/bwgctest-v4-')
+EOF
+gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role roles/secretmanager.admin \
+  --condition-from-file "${TMPDIR:-/tmp}/bwgctest-v4-secrets.yaml" --format none
 # The account the test instances run as. CI may attach it, and nothing else.
 gcloud iam service-accounts add-iam-policy-binding v4-gce-inst@$P.iam.gserviceaccount.com \
   --member "serviceAccount:$SA" --role roles/iam.serviceAccountUser
@@ -45,7 +55,6 @@ gcloud iam workload-identity-pools providers create-oidc v4 --location global \
   --workload-identity-pool github-v4 --issuer-uri https://token.actions.githubusercontent.com \
   --attribute-mapping "google.subject=assertion.sub" \
   --attribute-condition "assertion.repository_id == '261331911' && assertion.workflow_ref == 'dadatuputi/bitwarden_gcloud/.github/workflows/v4.yml@refs/heads/v4' && assertion.event_name == 'workflow_dispatch'"
-N=$(gcloud projects describe $P --format 'value(projectNumber)')
 gcloud iam service-accounts add-iam-policy-binding "$SA" --role roles/iam.workloadIdentityUser \
   --member "principalSet://iam.googleapis.com/projects/$N/locations/global/workloadIdentityPools/github-v4/*"
 gh variable set V4_GCE_PROVIDER -R dadatuputi/bitwarden_gcloud \

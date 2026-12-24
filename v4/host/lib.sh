@@ -1,7 +1,7 @@
 # Sourced by the other host scripts. /var/lib/bwgc/config sets:
 #   HOST_VERSION MOUNT DOMAIN EMAIL ACME_CA
 #   BWGC_IMAGE BWGC_INITIAL BWGC_SIGNER COSIGN_IMAGE VW_IMAGE VW_INITIAL VW_DELAY_DAYS
-#   BACKUP_BUCKET BACKUP_PREFIX BACKUP_KEEP BACKUP_RETENTION_DAYS
+#   BACKUP_BUCKET BACKUP_PREFIX BACKUP_KEEP BACKUP_RETENTION_DAYS SECRET
 CONFIG=${BWGC_CONFIG:-/var/lib/bwgc/config}
 # shellcheck disable=SC1090
 . "$CONFIG"
@@ -116,4 +116,44 @@ recover() { # recover <unit>; the caller holds the lock
 	fi
 	set_digest "$1" "$old" || return 1
 	rm -f "$STATE/$1.prev" "$STATE/$1.updating"
+}
+
+# Vaultwarden's secrets (SMTP_PASSWORD, ADMIN_TOKEN, ...) are one Secret Manager
+# secret, read into memory at each start; none is on the disk.
+SECRETS_ENV=${BWGC_RUN:-/run}/bwgc-secrets.env
+metadata() { curl -sf --max-time 10 -H 'Metadata-Flavor: Google' "http://169.254.169.254/computeMetadata/v1/$1"; }
+fetch_secrets() {
+	fails=${BWGC_RUN:-/run}/bwgc-secrets.fails
+	n=$(cat "$fails" 2>/dev/null || echo 0)
+	[ "$n" -eq 0 ] || sleep $((n < 10 ? n * 30 : 300))
+	tok=$(metadata instance/service-accounts/default/token | tr -d ' \n' | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p') || tok=
+	proj=$(metadata project/project-id) || proj=
+	resp=
+	if [ -n "$tok" ] && [ -n "$proj" ]; then
+		resp=$(curl -sf --max-time 20 -H "Authorization: Bearer $tok" \
+			"https://secretmanager.googleapis.com/v1/projects/$proj/secrets/$SECRET/versions/latest:access") || resp=
+	fi
+	data=$(printf '%s' "$resp" | tr -d ' \n' | sed -n 's/.*"data":"\([^"]*\)".*/\1/p')
+	if [ -z "$data" ]; then
+		echo $((n + 1)) > "$fails"
+		log "could not read secret $SECRET from Secret Manager (try $((n + 1)))"
+		return 1
+	fi
+	(umask 077; printf '%s' "$data" | base64 -d > "$SECRETS_ENV.tmp") && mv "$SECRETS_ENV.tmp" "$SECRETS_ENV"
+	rm -f "$fails"
+}
+
+# The mail settings and the sign-up setting, not the vault's other secrets.
+mail_env() { # mail_env <file>
+	{ cat "$MOUNT/vaultwarden.env"; cat "$SECRETS_ENV" 2>/dev/null; } \
+		| grep -E '^(SMTP_[A-Z_]+|ALERT_EMAIL|SIGNUPS_ALLOWED)=' > "$1" || true
+}
+
+mail_test() { # mail_test <code>: as the weekly check would send it
+	fetch_secrets || return 1
+	f=$(mktemp "${BWGC_RUN:-/run}/bwgc-mail.XXXXXX")
+	mail_env "$f"
+	rc=0; job --network bwgc --memory 64m --tmpfs /tmp --env-file "$f" -e "DOMAIN=$DOMAIN" -- mail-test "$1" || rc=$?
+	rm -f "$f"
+	return "$rc"
 }

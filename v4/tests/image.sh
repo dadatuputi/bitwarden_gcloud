@@ -102,6 +102,16 @@ out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=13
 check "check flags open sign-ups" 'printf "%s" "$out" | grep -q "sign-ups are open: anyone who finds https://vault.test"'
 out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=117 -e UPDATE_STRATEGY= "$IMG" bwgc check 2>&1 || true)
 check "check flags an old COS and updates off" 'printf "%s" "$out" | grep -q "out of support" && printf "%s" "$out" | grep -q "automatic updates are off"'
+mkdir -p "$T/fw/z"
+printf '# countries: cn au\n1.0.0.0/24\n2.0.0.0/16\n3.0.0.0/8\n' > "$T/fw/ranges"
+printf '1.0.0.0/24\r\n2.0.0.0/16\r\n' > "$T/fw/z/cn-aggregated.zone"
+awk 'BEGIN { print "3.0.0.0/8"; for (i = 0; i < 9; i++) printf "4.%d.0.0/16\n", i }' > "$T/fw/z/au-aggregated.zone"
+chmod -R a+rX "$T/fw"
+out=$(docker run --rm $hard --network none -v "$T/fw/ranges:/fw:ro" -v "$T/fw/z:/z:ro" -e CB_URL=file:///z \
+	-e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e SIGNUPS_ALLOWED=false \
+	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
+check "check flags a country list that moved on, and only that one" 'printf "%s" "$out" | grep -q "the address list for au has 9 ranges the firewall lacks" && ! printf "%s" "$out" | grep -q "list for cn"'
+check "  with the command that updates the rules" 'printf "%s" "$out" | grep -q "countries --instance NAME cn,au"'
 check "verify refuses a tag" '! docker run --rm --network none "$IMG" bwgc verify-bwgc ghcr.io/a/b:1 >/dev/null 2>&1'
 
 echo "$pass passed, $fail failed"

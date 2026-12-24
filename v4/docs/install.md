@@ -26,14 +26,21 @@ The script shows what it will create and asks before it starts:
 When it finishes it prints the address. Point an A record for your domain at it; Caddy
 gets a Let's Encrypt certificate as soon as the name resolves.
 
-Then set your mail server, so Vaultwarden can send invitations and the weekly check can
-reach you, create your account, and close sign-ups. Until you close them, anyone who finds
-the name can create an account, and the weekly check mails you about it:
+Then set up mail, so Vaultwarden can send invitations and the weekly check can reach you.
+`install` offers this when it finishes; you can also run it any time:
 
 ```sh
-v4/bwgc.sh env --instance bwgc --zone us-east1-b set \
-    SMTP_HOST=smtp.example.com SMTP_FROM=vault@example.com SMTP_USERNAME=vault@example.com \
-    SMTP_PASSWORD='...' ALERT_EMAIL=you@example.com
+v4/bwgc.sh mail --instance bwgc --zone us-east1-b
+```
+
+It asks for your SMTP server, port, user name, password (not shown) and addresses, stores the
+password in Secret Manager and the rest in the vault's settings, restarts the vault, and mails
+a six-digit code through the vault's own mail settings. Mail works once you type the code back.
+
+Then create your account and close sign-ups. Until you close them, anyone who finds the name
+can create an account, and the weekly check mails you about it:
+
+```sh
 v4/bwgc.sh env --instance bwgc --zone us-east1-b set SIGNUPS_ALLOWED=false
 ```
 

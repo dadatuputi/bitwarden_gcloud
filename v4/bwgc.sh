@@ -9,6 +9,7 @@
 #   bwgc.sh status     --instance NAME [--alert-email ADDR]   (ADDR: set up the outage alert)
 #   bwgc.sh env        --instance NAME [--bwgc] show | set KEY=VALUE... | unset KEY...
 #   bwgc.sh countries  --instance NAME [cn,au | off]   drop HTTPS from these countries
+#   bwgc.sh mail       --instance NAME         set up mail and prove it with a code
 #   bwgc.sh print-cloud-config [install options]
 #
 # Common options: --project P --zone Z --account A --yes --no-iap
@@ -220,19 +221,42 @@ ensure_bucket() {
 		rm -f "$lc"
 		echo "created gs://$BUCKET in $REGION: deletes after $BACKUP_RETENTION_DAYS days, nothing deletable for $BUCKET_RETENTION_DAYS"
 	fi
-	# A new service account can take a minute to be visible to IAM.
+	grant "let $SA create objects in gs://$BUCKET" storage buckets add-iam-policy-binding "gs://$BUCKET" \
+		--member "serviceAccount:$SA" --role roles/storage.objectCreator
+	echo "$SA can create objects in gs://$BUCKET and nothing else"
+}
+
+# A new service account can take a minute to be visible to IAM.
+grant() { # grant <what> <gcloud args...>
+	what=$1; shift
 	err=$(mktemp); i=0
-	until gc storage buckets add-iam-policy-binding "gs://$BUCKET" --member "serviceAccount:$SA" \
-		--role roles/storage.objectCreator >/dev/null 2>"$err"; do
+	until gc "$@" >/dev/null 2>"$err"; do
 		i=$((i + 1))
 		if [ "$i" -ge 18 ] || ! grep -q 'does not exist' "$err"; then
-			cat "$err" >&2; rm -f "$err"; die "could not let $SA create objects in gs://$BUCKET"
+			cat "$err" >&2; rm -f "$err"; die "could not $what"
 		fi
 		[ "$i" -gt 1 ] || echo "waiting for the new service account to appear..."
 		sleep 10
 	done
 	rm -f "$err"
-	echo "$SA can create objects in gs://$BUCKET and nothing else"
+}
+
+# Vaultwarden's secrets: one Secret Manager secret, readable by the vault's
+# account alone, read into memory at each start.
+ensure_secret() {
+	SECRET=$TAG-secrets
+	gc services list --enabled --format='value(config.name)' | grep -qx secretmanager.googleapis.com \
+		|| gc services enable secretmanager.googleapis.com >/dev/null
+	if gc secrets describe "$SECRET" >/dev/null 2>&1; then
+		echo "secret $SECRET exists"
+	else
+		printf '# set with: bwgc.sh env set SMTP_PASSWORD=...\n' \
+			| gc secrets create "$SECRET" --replication-policy automatic --data-file - >/dev/null
+		echo "created secret $SECRET in Secret Manager"
+	fi
+	grant "let $SA read $SECRET" secrets add-iam-policy-binding "$SECRET" --member "serviceAccount:$SA" \
+		--role roles/secretmanager.secretAccessor
+	echo "$SA can read $SECRET and no other secret"
 }
 
 ensure_firewall() {
@@ -248,70 +272,51 @@ ensure_firewall() {
 	fi
 }
 
-# A rule in a network firewall policy drops HTTPS from the listed countries at
-# Google's edge, so the instance never answers them. Google keeps the country
-# address lists. Port 80 stays open for Let's Encrypt.
-# One rule per project, on the instance's service account: installs that share
-# an account share the block. Turning it on makes the network check firewall
-# policies before its VPC rules; off puts the order back and removes the policy.
+# VPC firewall rules (free) drop HTTPS from the listed countries before it
+# reaches the instance, so scanners there get no reply and cause no billed
+# outbound traffic. The address lists are ipdeny.com's; the weekly check mails
+# when they have moved on, and running this again brings the rules up to date.
+# Port 80 stays open for Let's Encrypt.
+CB_URL=${BWGC_CB_URL:-https://www.ipdeny.com/ipblocks/data/aggregated}
 country_firewall() { # country_firewall <instance> <cn,au | off>
-	codes=$(printf '%s' "$2" | tr 'a-z \t' 'A-Z,,' | tr -s , | sed 's/^,//; s/,$//')
-	[ "$codes" != OFF ] || codes=
-	for c in $(printf '%s' "$codes" | tr , ' '); do
-		case "$c" in [A-Z][A-Z]) ;; *) die "not a two-letter country code: $c" ;; esac
+	codes=$(printf '%s' "$2" | tr 'A-Z,\t' 'a-z  ' | tr -s ' ' | sed 's/^ //; s/ $//')
+	[ "$codes" != off ] || codes=
+	for c in $codes; do
+		case "$c" in [a-z][a-z]) ;; *) die "not a two-letter country code: $c" ;; esac
 	done
 	load_settings "$1"
 	sa=$(gc compute instances describe "$1" --zone "$ZONE" --format='value(serviceAccounts[0].email)')
-	net=$(gc compute instances describe "$1" --zone "$ZONE" --format='value(networkInterfaces[0].network.basename())')
-	pol=$TAG-countries
-	fp="--firewall-policy $pol --global-firewall-policy"
-	if gc compute network-firewall-policies describe "$pol" --global >/dev/null 2>&1; then
-		# shellcheck disable=SC2086
-		other=$(gc compute network-firewall-policies rules describe 900 $fp --format='value(targetServiceAccounts[0])' 2>/dev/null || true)
-		[ -z "$other" ] || [ "$other" = "$sa" ] \
-			|| die "the country block already serves $other; one per project: turn it off there first"
-		order0=$(gc compute network-firewall-policies describe "$pol" --global --format='value(description)' | sed -n 's/.*order before: \([A-Z_]*\).*/\1/p')
-	elif [ -n "$codes" ]; then
-		order0=$(gc compute networks describe "$net" --format='value(networkFirewallPolicyEnforcementOrder)')
-		gc compute network-firewall-policies create "$pol" --global \
-			--description "bwgc: drop HTTPS from blocked countries; order before: ${order0:-AFTER_CLASSIC_FIREWALL}" >/dev/null
-	else
-		echo "the firewall blocks no countries"; return 0
-	fi
-	if [ -z "$codes" ]; then
-		# shellcheck disable=SC2086
-		if gc compute network-firewall-policies rules describe 900 $fp >/dev/null 2>&1; then
-			gc compute network-firewall-policies rules delete 900 $fp >/dev/null
-		fi
-		for a in $(gc compute network-firewall-policies describe "$pol" --global --format='value(associations[].name)' | tr ';' ' '); do
-			# shellcheck disable=SC2086
-			gc compute network-firewall-policies associations delete --name "$a" $fp >/dev/null
+	other=$(gc compute firewall-rules list --filter="name~^$TAG-block-" --format='value(targetServiceAccounts.list())' \
+		| tr ',;' '\n\n' | grep -v -x -F "$sa" | grep . | head -1 || true)
+	[ -z "$other" ] || die "the country block serves one instance per project, and $other has it: run 'countries off' for that instance first"
+	tmp=$(mktemp -d); keep=' '; : > "$tmp/all"
+	for c in $codes; do
+		curl -fsS --max-time 60 "$CB_URL/$c-aggregated.zone" | tr -d '\r' | grep -E '^[0-9.]+/[0-9]+$' > "$tmp/$c" || true
+		[ -s "$tmp/$c" ] || { rm -rf "$tmp"; die "could not fetch the address ranges for $c from $CB_URL"; }
+		split -l 4000 "$tmp/$c" "$tmp/$c.part."
+		n=0
+		for part in "$tmp/$c.part."*; do
+			n=$((n + 1)); r=$TAG-block-$c-$n; keep="$keep$r "
+			ranges=$(paste -sd, "$part")
+			if gc compute firewall-rules describe "$r" >/dev/null 2>&1; then
+				gc compute firewall-rules update "$r" --source-ranges "$ranges" --target-service-accounts "$sa" >/dev/null
+			else
+				gc compute firewall-rules create "$r" --direction INGRESS --action deny --rules tcp:443 \
+					--priority 900 --source-ranges "$ranges" --target-service-accounts "$sa" >/dev/null
+			fi
 		done
-		if [ -n "$order0" ] && [ "$(gc compute networks describe "$net" --format='value(networkFirewallPolicyEnforcementOrder)')" != "$order0" ]; then
-			gc compute networks update "$net" --network-firewall-policy-enforcement-order "$order0" >/dev/null
-		fi
-		gc compute network-firewall-policies delete "$pol" --global >/dev/null
-		echo "the firewall blocks no countries; network $net checks its rules in the order it had before"
-		return 0
-	fi
-	if ! gc compute network-firewall-policies describe "$pol" --global \
-		--format='value(associations[].attachmentTarget)' | tr ';' '\n' | grep -q "/networks/$net\$"; then
-		# shellcheck disable=SC2086
-		gc compute network-firewall-policies associations create $fp --network "$net" --name "$pol-$net" >/dev/null
-	fi
-	if [ "$(gc compute networks describe "$net" --format='value(networkFirewallPolicyEnforcementOrder)')" != BEFORE_CLASSIC_FIREWALL ]; then
-		echo "network $net now checks firewall policies before its VPC rules, for every instance on it; off puts it back"
-		gc compute networks update "$net" --network-firewall-policy-enforcement-order BEFORE_CLASSIC_FIREWALL >/dev/null
-	fi
-	# shellcheck disable=SC2086
-	if gc compute network-firewall-policies rules describe 900 $fp >/dev/null 2>&1; then
-		gc compute network-firewall-policies rules update 900 $fp --src-region-codes "$codes" \
-			--target-service-accounts "$sa" >/dev/null
-	else
-		gc compute network-firewall-policies rules create 900 $fp --direction INGRESS --action deny \
-			--layer4-configs tcp:443 --src-region-codes "$codes" --target-service-accounts "$sa" >/dev/null
-	fi
-	echo "the firewall drops HTTPS from $codes"
+		cat "$tmp/$c" >> "$tmp/all"
+		echo "the firewall drops HTTPS from $c: $(wc -l < "$tmp/$c" | tr -d ' ') address ranges in $n rule(s)"
+	done
+	for r in $(gc compute firewall-rules list --filter="name~^$TAG-block-" --format='value(name)'); do
+		case "$keep" in *" $r "*) ;; *) gc compute firewall-rules delete "$r" >/dev/null; echo "deleted firewall rule $r" ;; esac
+	done
+	[ -n "$codes" ] || echo "the firewall blocks no countries"
+	# What the rules hold, so the weekly check can tell when the lists move on.
+	{ echo "# countries: $codes"; sort "$tmp/all"; } | vm "$1" \
+		"sudo sh -c 'umask 022; d=$MOUNT/state; cat > \$d/firewall-ranges.new && mv \$d/firewall-ranges.new \$d/firewall-ranges'" \
+		|| echo "WARNING: could not record the ranges on $1; its weekly check will not see when they go stale" >&2
+	rm -rf "$tmp"
 }
 
 # Google checks https://DOMAIN/alive from three US locations every 15 minutes
@@ -371,7 +376,7 @@ resolve_images() {
 }
 
 write_cloud_config() { # -> CC SETTINGS files
-	CC=$(mktemp); SETTINGS=$(mktemp)
+	CC=$(mktemp); SETTINGS=$(mktemp); SECRET=$TAG-secrets
 	emit_v4_cloud_config > "$CC"
 	emit_settings > "$SETTINGS"
 }
@@ -383,7 +388,7 @@ create_instance() { # create_instance <name> <extra metadata k=v,...>
 		--disk "name=$DISK_NAME,device-name=$DISK_NAME,mode=rw,boot=no" \
 		--metadata-from-file "user-data=$CC,bwgc-settings=$SETTINGS" \
 		--metadata "enable-oslogin=TRUE,block-project-ssh-keys=TRUE,cos-update-strategy=update_enabled,google-logging-enabled=false${2:+,$2}" \
-		--service-account "$SA" --scopes https://www.googleapis.com/auth/devstorage.read_write \
+		--service-account "$SA" --scopes https://www.googleapis.com/auth/cloud-platform \
 		--tags "$TAGS" ${ADDRESS:+--address "$ADDRESS"} ${LABELS:+--labels "$LABELS"} \
 		--shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring >/dev/null
 	echo "created $1 on $IMAGE_FAMILY"
@@ -427,8 +432,8 @@ Installing bitwarden_gcloud v4 in $PROJECT ($ZONE):
   ssh        OS Login through IAP only
 EOF
 	confirm "Continue?"
-	say "Service account, bucket, firewall"
-	ensure_sa; ensure_bucket; ensure_firewall
+	say "Service account, bucket, secret, firewall"
+	ensure_sa; ensure_bucket; ensure_secret; ensure_firewall
 	ensure_address "$NAME-ip"
 	say "Data disk and instance"
 	gc compute disks create "$DISK_NAME" --zone "$ZONE" --size "$DISK_SIZE" --type pd-standard \
@@ -443,11 +448,15 @@ EOF
 	cat <<EOF
 
 Installed. Point an A record for $DOMAIN at $ip.
-Settings such as ADMIN_TOKEN and SMTP_* go in with:
-    $0 env --instance $NAME --zone $ZONE set SMTP_HOST=smtp.example.com ...
+Set up mail, which the vault and its alerts need, with:
+    $0 mail --instance $NAME --zone $ZONE
 After you create your account, close sign-ups:
     $0 env --instance $NAME --zone $ZONE set SIGNUPS_ALLOWED=false
 EOF
+	if [ -t 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
+		go=; ask go "Set up mail now? (y/n)" y
+		case "$go" in [Yy]*) INSTANCE=$NAME; cmd_mail ;; esac
+	fi
 }
 
 # --- replacing an instance -------------------------------------------------------
@@ -581,12 +590,15 @@ umask 077
 keys=" ADMIN_TOKEN SIGNUPS_ALLOWED INVITATIONS_ALLOWED SHOW_PASSWORD_HINT SMTP_HOST SMTP_FROM SMTP_FROM_NAME SMTP_PORT SMTP_SECURITY SMTP_USERNAME SMTP_PASSWORD PUSH_ENABLED PUSH_INSTALLATION_ID PUSH_INSTALLATION_KEY PUSH_RELAY_URI PUSH_IDENTITY_URI YUBICO_CLIENT_ID YUBICO_SECRET_KEY YUBICO_SERVER ORG_CREATION_USERS TZ LOG_LEVEL DOMAIN "
 docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" > $M/.v3-env
 : > $M/vaultwarden.env.tmp
+secrets=
 while IFS= read -r line; do
 	k=${line%%=*}; v=${line#*=}
 	case "$keys" in *" $k "*) ;; *) continue ;; esac
 	[ -n "$v" ] || continue
-	printf "%s\n" "$line" >> $M/vaultwarden.env.tmp
+	case "$k" in *TOKEN*|*PASSWORD*|*KEY*|*SECRET*) secrets="$secrets$line
+" ;; *) printf "%s\n" "$line" >> $M/vaultwarden.env.tmp ;; esac
 done < $M/.v3-env
+echo "SECRETS $(printf "%s" "$secrets" | base64 | tr -d "\n")"
 alert=$(docker inspect backup --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^BACKUP_EMAIL_TO=//p")
 case "$alert" in *@*) case "$alert" in *"<"*) ;; *) printf "ALERT_EMAIL=%s\n" "$alert" >> $M/vaultwarden.env.tmp ;; esac ;; esac
 rm -f $M/.v3-env
@@ -653,8 +665,8 @@ Migrating $INSTANCE (v3) to $new (v4) in $PROJECT ($ZONE), data disk $DISK_NAME.
   - the country block moves to Google's firewall; fail2ban, ddclient and watchtower do not exist in v4
 EOF
 	confirm "Continue?"
-	say "Service account, bucket, firewall"
-	ensure_sa; ensure_bucket; ensure_firewall
+	say "Service account, bucket, secret, firewall"
+	ensure_sa; ensure_bucket; ensure_secret; ensure_firewall
 
 	say "Converting the data on $INSTANCE"
 	OLD=$INSTANCE OLD_V3=1 RECOVER=v3-stack
@@ -682,18 +694,17 @@ EOF
 		|| vm_old "$INSTANCE" "sudo cat $bk" > "bwgc-backups/$(basename "$bk")"
 	echo "downloaded bwgc-backups/$(basename "$bk")"
 
+	secret_edit set <<EOF
+$(printf '%s\n' "$out" | sed -n 's/^SECRETS //p' | base64 -d)
+EOF
 	write_cloud_config
 	replace_instance "$INSTANCE" "$new" 1 "bwgc-replaces=$INSTANCE"
 	rm -f "$CC" "$SETTINGS"
 	ensure_uptime "$new" || echo "WARNING: the outage alert could not be set up" >&2
 	if [ -n "$carried" ]; then
-		cat <<EOF
-
-v3 blocked HTTPS from $carried. v4 leaves that off: in v4 it is a Google firewall rule
-(Cloud NGFW Standard, about \$0.018 per GB it checks, a few cents a month), not a free container.
-To turn it on:
-    $0 countries --instance $new --zone $ZONE $(printf '%s' "$carried" | tr ' ' ,)
-EOF
+		# A separate run, so set -e holds inside it.
+		sh "$0" countries --instance "$new" --zone "$ZONE" ${PROJECT:+--project "$PROJECT"} ${ACCOUNT:+--account "$ACCOUNT"} \
+			"$carried" || echo "WARNING: the country block did not carry over; retry with: $0 countries --instance $new --zone $ZONE $(printf '%s' "$carried" | tr ' ' ,)" >&2
 	fi
 	cat <<EOF
 
@@ -734,13 +745,11 @@ cmd_rollback() {
 	# The v3 instance's cached Vaultwarden may be older than the database v4 ran.
 	vm_old "$TO_INSTANCE" 'sudo sh /var/lib/bwgc/compose.sh pull -q && sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1 \
 		|| echo "WARNING: could not pull the v3 images on $TO_INSTANCE" >&2
-	sa=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(serviceAccounts[0].email)')
-	if [ -n "$sa" ] && [ "$(gc compute network-firewall-policies rules describe 900 --firewall-policy "$TAG-countries" \
-		--global-firewall-policy --format='value(targetServiceAccounts[0])' 2>/dev/null || true)" = "$sa" ]; then
-		# A separate run, so set -e holds inside it.
-		sh "$0" countries --instance "$INSTANCE" --zone "$ZONE" ${PROJECT:+--project "$PROJECT"} ${ACCOUNT:+--account "$ACCOUNT"} off \
-			|| echo "WARNING: the v4 country block is still on; remove it with: $0 countries --instance $INSTANCE --zone $ZONE off" >&2
-	fi
+	# v3 runs its own country block; v4's rules go.
+	for r in $(gc compute firewall-rules list --filter="name~^$TAG-block-" --format='value(name)' 2>/dev/null); do
+		gc compute firewall-rules delete "$r" >/dev/null && echo "deleted firewall rule $r" \
+			|| echo "WARNING: could not delete firewall rule $r" >&2
+	done
 	echo "$TO_INSTANCE serves the vault again on v3. $INSTANCE is stopped."
 }
 
@@ -856,14 +865,47 @@ set|unset)
 	echo "updated $f and restarted $TARGET" ;;
 esac
 '
+# Keys whose values are secrets live in Secret Manager, the rest in the env file.
+is_secret() { case "${1%%=*}" in *TOKEN*|*PASSWORD*|*KEY*|*SECRET*) return 0 ;; esac; return 1; }
+secret_edit() { # secret_edit set|unset < KEY=value lines: one new version, the older ones destroyed
+	cur=$(gc secrets versions access latest --secret "$SECRET")
+	while IFS= read -r kv; do
+		[ -n "$kv" ] || continue
+		k=${kv%%=*}
+		case "$k" in ""|*[!A-Z0-9_]*) die "not a variable name: $k" ;; esac
+		cur=$(printf '%s\n' "$cur" | grep -v "^$k=" || true)
+		[ "$1" = unset ] || cur=$(printf '%s\n%s' "$cur" "$kv")
+	done
+	printf '%s\n' "$cur" | gc secrets versions add "$SECRET" --data-file - >/dev/null
+	for v in $(gc secrets versions list "$SECRET" --filter state=ENABLED --sort-by ~createTime \
+		--format 'value(name.basename())' | tail -n +2); do
+		gc secrets versions destroy "$v" --secret "$SECRET" >/dev/null
+	done
+}
 cmd_env() {
 	need_zone
 	[ -n "$INSTANCE" ] || die "pass --instance"
 	op=${1:-show}; [ $# -gt 0 ] && shift
 	case "$op" in show|set|unset) ;; *) die "env takes show, set or unset" ;; esac
+	load_settings "$INSTANCE"; SECRET=$TAG-secrets
+	plain=; secret=
+	for a in "$@"; do
+		if [ "$ENV_TARGET" = vaultwarden ] && is_secret "$a"; then secret="$secret$a
+"; else plain="$plain$a
+"; fi
+	done
+	if [ -n "$secret" ]; then
+		secret_edit "$op" <<EOF
+$secret
+EOF
+		echo "updated $SECRET in Secret Manager"
+	fi
 	# Values travel base64-encoded, so no quoting reaches the remote shell.
-	b64=$(for a in "$@"; do printf '%s\n' "$a"; done | base64 | tr -d '\n')
+	b64=$(printf '%s' "$plain" | base64 | tr -d '\n')
 	printf 'TARGET=%s\nOP=%s\nARGS=%s\n%s' "$ENV_TARGET" "$op" "$b64" "$ENV_EDIT" | vm "$INSTANCE" 'sudo sh -s'
+	if [ "$op" = show ] && [ "$ENV_TARGET" = vaultwarden ]; then
+		gc secrets versions access latest --secret "$SECRET" | sed -n 's/^\([A-Z0-9_]*\)=.*/\1=(set, in Secret Manager)/p'
+	fi
 }
 
 cmd_countries() {
@@ -871,11 +913,75 @@ cmd_countries() {
 	[ -n "$INSTANCE" ] || die "pass --instance"
 	if [ $# -eq 0 ]; then
 		load_settings "$INSTANCE"
-		gc compute network-firewall-policies rules describe 900 --firewall-policy "$TAG-countries" --global-firewall-policy \
-			--format='value(match.srcRegionCodes.list())' 2>/dev/null || echo "none"
+		gc compute firewall-rules list --filter="name~^$TAG-block-" --format='value(name)' \
+			| sed -n "s/^$TAG-block-\([a-z][a-z]\)-[0-9]*\$/\1/p" | sort -u | paste -sd, - | grep . || echo none
 		return 0
 	fi
 	country_firewall "$INSTANCE" "$*"
+}
+
+ask() { # ask <var> <question> [default]: reads from the terminal
+	printf '%s%s: ' "$2" "${3:+ [$3]}"
+	IFS= read -r ans || die "no answer"
+	eval "$1=\${ans:-\${3:-}}"
+}
+cmd_mail() {
+	need_zone
+	[ -n "$INSTANCE" ] || die "pass --instance"
+	[ -t 0 ] || die "mail asks questions: run it in a terminal"
+	load_settings "$INSTANCE"
+	ENV_TARGET=vaultwarden
+	[ -n "$ALERT_TO" ] || [ "$EMAIL" = internal ] || ALERT_TO=$EMAIL
+	cat <<EOF
+
+The vault sends mail to confirm accounts, for emergency access and for hints,
+and the weekly check mails you when something needs attention. Use your mail
+provider's SMTP settings; many need an app password rather than your own.
+
+EOF
+	edit=1 m_host='' m_port='' m_sec='' m_user='' m_from='' m_to='' got='' again=''
+	while :; do
+		if [ "$edit" -eq 1 ]; then
+			ask m_host "SMTP server, for example smtp.gmail.com"
+			[ -n "$m_host" ] || die "no SMTP server given"
+			ask m_port "Port (587, or 465 for TLS from the start)" 587
+			case "$m_port" in 465) d=force_tls ;; *) d=starttls ;; esac
+			ask m_sec "Security: starttls, force_tls or off" "$d"
+			case "$m_sec" in starttls|force_tls|off) ;; *) echo "not one of starttls, force_tls, off"; continue ;; esac
+			ask m_user "User name (blank for none)"
+			m_pass=
+			if [ -n "$m_user" ]; then
+				printf 'Password (not shown): '
+				trap 'stty echo; exit 130' INT
+				stty -echo; IFS= read -r m_pass || true; stty echo; echo
+				trap - INT
+			fi
+			case "$m_user" in *@*) d=$m_user ;; *) d= ;; esac
+			ask m_from "Send from address" "$d"
+			ask m_to "Send the vault's alerts to" "${ALERT_TO:-$d}"
+			set -- SMTP_HOST="$m_host" SMTP_PORT="$m_port" SMTP_SECURITY="$m_sec" SMTP_FROM="$m_from" ALERT_EMAIL="$m_to"
+			[ -z "$m_user" ] || set -- "$@" SMTP_USERNAME="$m_user" SMTP_PASSWORD="$m_pass"
+			[ -n "$m_user" ] || cmd_env unset SMTP_USERNAME SMTP_PASSWORD >/dev/null
+			cmd_env set "$@"
+			wait_ready "$INSTANCE" || { echo "the vault did not start with these settings; try again"; continue; }
+			edit=0
+		fi
+		code=$(od -An -N4 -tu4 /dev/urandom | awk '{ printf "%06d", $1 % 1000000 }')
+		if vm "$INSTANCE" "sudo sh -c '. /var/lib/bwgc/lib.sh; mail_test $code'"; then
+			echo "Sent a code to $m_to. It can take a minute; look in spam too."
+			ask got "Code from the mail (blank to send another, e to change the settings)"
+			case "$got" in
+			"$code") echo "Mail works."; return 0 ;;
+			e) edit=1 ;;
+			"") ;;
+			*) echo "That is not the code in the newest mail." ;;
+			esac
+		else
+			echo "The vault could not send the mail; the lines above say why."
+			ask again "Change the settings (e), try again (Enter) or stop (q)"
+			case "$again" in q) die "mail is not set up" ;; e) edit=1 ;; esac
+		fi
+	done
 }
 
 cmd_print() {
@@ -883,6 +989,7 @@ cmd_print() {
 	[ -n "$EMAIL" ] || EMAIL=you@example.com
 	[ -n "$DISK_NAME" ] || DISK_NAME="${NAME:-bwgc}-data"
 	[ -n "$BWGC_INITIAL" ] || BWGC_INITIAL="${BWGC_IMAGE%:*}@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	SECRET=$TAG-secrets
 	emit_v4_cloud_config
 }
 
@@ -895,6 +1002,7 @@ upgrade-os) cmd_upgrade_os ;;
 status) cmd_status ;;
 env) cmd_env "$@" ;;
 countries) cmd_countries "$@" ;;
+mail) cmd_mail ;;
 print-cloud-config) cmd_print ;;
 *) usage 2 ;;
 esac

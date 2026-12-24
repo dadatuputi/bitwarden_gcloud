@@ -111,15 +111,19 @@ printf 'DROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$V3_CONVERT" | sed "s#^M=/mnt/
 	| PATH="$T/bin:$PATH" sh -s > "$T/convert.out" 2>&1 || true
 check "v3 conversion completes" 'grep -q CONVERTED "$T/convert.out"'
 [ -f "$M/vaultwarden.env" ] || { cat "$T/convert.out"; : > "$M/vaultwarden.env"; }
-cat > "$T/want.env" <<'EOF'
+cat > "$T/want.secrets" <<'EOF'
 ADMIN_TOKEN=$argon2id$v=19$m=65540,t=3,p=4$abc$def
 SMTP_PASSWORD=pa ss"word'$HOME `x`
+EOF
+cat > "$T/want.env" <<'EOF'
 SMTP_HOST=smtp.example.com
 SIGNUPS_ALLOWED=false
 DOMAIN=https://vault.example.com
 ALERT_EMAIL=me@example.com
 EOF
 check "v3 env keeps allow-listed values byte for byte" 'cmp -s "$T/want.env" "$M/vaultwarden.env"'
+check "  and passes its secrets out, byte for byte, for Secret Manager" 'sed -n "s/^SECRETS //p" "$T/convert.out" | base64 -d | cmp -s "$T/want.secrets" -'
+check "  leaving none on the disk" '! grep -rq "pa ss" "$M/vaultwarden.env" "$M/bwgc.env"'
 check "v3 bwgc.env has domain and email" '[ "$(cat "$M/bwgc.env" 2>/dev/null)" = "$(printf "DOMAIN=vault.example.com\nEMAIL=me@example.com")" ]'
 check "v3 country list is reported for the firewall" 'grep -qx "COUNTRIES CN AU" "$T/convert.out"'
 check "v3 data moved and linked back" '[ -f "$M/data/rsa_key.pem" ] && [ -L "$D/bitwarden" ]'

@@ -2,6 +2,7 @@
 # Jobs the host runs from this image, so their logic updates with it:
 #   bwgc backup               archive a snapshot of /data into /out
 #   bwgc check                weekly health report, mailed when something is wrong
+#   bwgc mail-test CODE       mails CODE to ALERT_EMAIL with the vault's SMTP settings
 #   bwgc verify-bwgc REF      cosign signature of a bwgc image by digest
 #   bwgc verify-vaultwarden REF   GitHub build attestation of a Vaultwarden image
 set -eu
@@ -106,6 +107,18 @@ check() {
 		[ "$total" -lt 4000000000 ] || add "backups of this size kept for ${BACKUP_RETENTION_DAYS:-90} days need about $((total / 1000000000)) GB, over the 5 GB free tier"
 	fi
 
+	# /fw: the ranges bwgc.sh put in the firewall, headed "# countries: cn au".
+	if [ -s /fw ]; then
+		cs=$(sed -n '1s/^# countries: //p' /fw)
+		for c in $cs; do
+			now=$(curl -fsS --max-time 60 "${CB_URL:-https://www.ipdeny.com/ipblocks/data/aggregated}/$c-aggregated.zone" \
+				| tr -d '\r' | grep -E '^[0-9.]+/[0-9]+$') || { add "could not fetch the address list for $c"; continue; }
+			total=$(printf '%s\n' "$now" | wc -l)
+			new=$(printf '%s\n' "$now" | awk 'NR == FNR { a[$0]; next } !($0 in a)' /fw - | wc -l)
+			[ "$new" -le $((total / 50)) ] || add "the address list for $c has $new ranges the firewall lacks: run 'bwgc.sh countries --instance NAME $(echo "$cs" | tr ' ' ,)' again"
+		done
+	fi
+
 	[ "${SIGNUPS_ALLOWED:-true}" = false ] || add "sign-ups are open: anyone who finds https://${DOMAIN:-the vault} can create an account. Once your accounts exist, run: bwgc.sh env set SIGNUPS_ALLOWED=false"
 
 	if [ -z "$problems" ]; then
@@ -114,12 +127,12 @@ check() {
 	fi
 	printf 'bwgc check found problems:\n%s' "$problems"
 	if [ -n "${SMTP_HOST:-}" ] && [ -n "${ALERT_EMAIL:-}" ]; then
-		mail_alert "$problems" || log "could not send the alert e-mail"
+		mail "needs attention" "$problems" || log "could not send the alert e-mail"
 	fi
 	return 1
 }
 
-mail_alert() {
+mail() { # mail <subject> <body>
 	case "${SMTP_SECURITY:-starttls}" in
 	force_tls) url="smtps://$SMTP_HOST:${SMTP_PORT:-465}"; tls= ;;
 	off)
@@ -130,8 +143,8 @@ mail_alert() {
 	from=${SMTP_FROM:-$ALERT_EMAIL}
 	msg=$(mktemp)
 	{
-		printf 'From: %s\nTo: %s\nSubject: bitwarden_gcloud needs attention (%s)\n\n' "$from" "$ALERT_EMAIL" "${DOMAIN:-vault}"
-		printf '%s' "$1"
+		printf 'From: %s\nTo: %s\nSubject: bitwarden_gcloud %s (%s)\n\n' "$from" "$ALERT_EMAIL" "$1" "${DOMAIN:-vault}"
+		printf '%s' "$2"
 	} > "$msg"
 	set -- --silent --show-error --max-time 60 $tls --mail-from "$from" --mail-rcpt "$ALERT_EMAIL" --upload-file "$msg"
 	if [ -n "${SMTP_USERNAME:-}" ]; then
@@ -167,8 +180,12 @@ cmd=${1:-}
 case "$cmd" in
 backup) backup ;;
 check) check ;;
+mail-test)
+	case "${1:-}" in [0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) die "mail-test takes a six-digit code" ;; esac
+	[ -n "${SMTP_HOST:-}" ] && [ -n "${ALERT_EMAIL:-}" ] || die "set SMTP_HOST and ALERT_EMAIL first"
+	mail "mail test" "$(printf 'Your vault can send mail. The code is %s.\n\nType it where bwgc.sh asks for it.\n' "$1")" ;;
 verify-bwgc) verify_bwgc "${1:?image}" ;;
 verify-vaultwarden) verify_vaultwarden "${1:?image}" ;;
 version) cat /etc/bwgc-version ;;
-*) echo "usage: bwgc backup|check|verify-bwgc REF|verify-vaultwarden REF|version" >&2; exit 2 ;;
+*) echo "usage: bwgc backup|check|mail-test CODE|verify-bwgc REF|verify-vaultwarden REF|version" >&2; exit 2 ;;
 esac
