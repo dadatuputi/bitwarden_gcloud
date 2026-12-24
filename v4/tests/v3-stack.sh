@@ -58,14 +58,16 @@ check "the conversion completes" 'grep -q CONVERTED "$T/convert.out"' || cat "$T
 bk=$(sed -n 's/^BACKUP //p' "$T/convert.out")
 check "the v3 containers are gone" '[ -z "$(docker ps -aq --filter label=com.docker.compose.project=bwgcv3test)" ]'
 check "the pre-migration backup holds the account" '$S tar -xzOf "$bk" db.sqlite3 > "$T/db" && python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); sys.exit(0 if c.execute(\"select client_kdf_iter from users\").fetchall()==[(634567,)] else 1)" "$T/db"'
-check "the env file keeps the SMTP password" '$S grep -qxF "SMTP_PASSWORD=$SMTP_PW" "$M/vaultwarden.env"'
+sed -n 's/^SECRETS //p' "$T/convert.out" | base64 -d > "$T/secrets.env"
+check "the SMTP password goes out for Secret Manager, byte for byte" 'grep -qxF "SMTP_PASSWORD=$SMTP_PW" "$T/secrets.env"'
+check "  and stays off the disk" '! $S grep -q "^SMTP_PASSWORD=" "$M/vaultwarden.env"'
 check "the data belongs to uid 1000" '[ "$(stat -c %u "$M/data")" = 1000 ]'
 
 # --- v4's Vaultwarden on the converted data, as run.sh starts it --------------------
 VW=vaultwarden/server:latest-alpine
 $S cp "$M/vaultwarden.env" "$T/vw.env"; $S chmod 644 "$T/vw.env"
 docker run -d --name vaultwarden --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
-	--env-file "$T/vw.env" -e ROCKET_PORT=8080 -e IP_HEADER=X-Real-IP -v "$M/data:/data" "$VW" >/dev/null
+	--env-file "$T/vw.env" --env-file "$T/secrets.env" -e ROCKET_PORT=8080 -e IP_HEADER=X-Real-IP -v "$M/data:/data" "$VW" >/dev/null
 check "v4 Vaultwarden starts on the converted data" 'up vaultwarden http://localhost:8080'
 check "migrated: the account is there" 'prelogin vaultwarden http://localhost:8080 c@example.test | grep -q 634567'
 check "migrated: the attachment is there" '[ "$(docker exec vaultwarden cat /data/attachments/v4test/marker)" = marker ]'
