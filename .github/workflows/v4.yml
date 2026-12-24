@@ -1,0 +1,83 @@
+name: v4
+
+on:
+  push:
+    paths: [ "v4/**", ".github/workflows/v4.yml" ]
+  pull_request:
+    paths: [ "v4/**", ".github/workflows/v4.yml" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v4-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install shellcheck and cloud-init
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q shellcheck cloud-init python3-yaml
+
+      - name: Shellcheck
+        run: shellcheck -s sh -S warning -e SC2034,SC2016,SC2254,SC1091 v4/bwgc.sh v4/lib-cloud-config.sh v4/host/*.sh v4/image/bwgc v4/tests/*.sh v4/tests/gce/*.sh
+
+      - name: Unit tests
+        run: v4/tests/unit.sh
+
+      - name: Build the image
+        run: docker build --build-arg BWGC_VERSION=test-${{ github.sha }} -t bwgc-v4:test v4/image
+
+      - name: Container tests
+        run: v4/tests/image.sh bwgc-v4:test
+
+      - name: Install cosign
+        if: github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      # Throwaway images for the Google Cloud test, on ttl.sh so nothing that
+      # existing installs follow is touched. A and B are good, BAD does not
+      # start, UNSIGNED has no signature. They expire after 24 hours.
+      - name: Push and sign test images
+        if: github.event_name != 'pull_request'
+        run: |
+          set -eu
+          base=ttl.sh/bwgctest-v4-$(cat /proc/sys/kernel/random/uuid | tr -d -)
+          push() { # push <tag> <dockerfile text or empty>
+            if [ -n "$2" ]; then
+              printf '%s\n' "$2" | docker build -q --build-arg BWGC_VERSION="$1" -t "$base:$1-24h" -f - v4/image >/dev/null
+            else
+              docker tag bwgc-v4:test "$base:$1-24h"
+            fi
+            docker push -q "$base:$1-24h" >/dev/null
+            docker inspect --format '{{index .RepoDigests 0}}' "$base:$1-24h"
+          }
+          A=$(push a "")
+          B=$(push b "$(printf 'FROM bwgc-v4:test\nUSER 0\nRUN echo b > /etc/bwgc-version\nUSER 1000:1000\n')")
+          BAD=$(push bad "$(printf 'FROM bwgc-v4:test\nCMD ["caddy","run","--config","/etc/caddy/missing"]\n')")
+          UNSIGNED=$(push unsigned "$(printf 'FROM bwgc-v4:test\nUSER 0\nRUN echo unsigned > /etc/bwgc-version\nUSER 1000:1000\n')")
+          for ref in "$A" "$B" "$BAD"; do cosign sign --yes "$ref" >/dev/null; done
+          cosign verify --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/v4.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$A" >/dev/null
+          {
+            echo "BWGCTEST_TAG=$base"
+            echo "BWGCTEST_A=$A"
+            echo "BWGCTEST_B=$B"
+            echo "BWGCTEST_BAD=$BAD"
+            echo "BWGCTEST_UNSIGNED=$UNSIGNED"
+            echo "BWGCTEST_SIGNER=^https://github\\.com/${GITHUB_REPOSITORY}/\\.github/workflows/v4\\.yml@${GITHUB_REF}\$"
+            echo "BWGCTEST_COMMIT=${GITHUB_SHA}"
+            echo "BWGCTEST_EXPIRES=$(date -u -d '+24 hours' +%Y-%m-%dT%H:%MZ)"
+          } > /tmp/test-images.env
+          m=@@v4; sed "s/^/${m}test@@ /" /tmp/test-images.env
+          { echo '```'; cat /tmp/test-images.env; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

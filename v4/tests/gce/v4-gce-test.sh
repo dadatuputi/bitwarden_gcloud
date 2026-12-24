@@ -1,0 +1,404 @@
+#!/bin/sh
+# End-to-end test of v4 on real Google Cloud, run from a Mac (or any machine
+# with gcloud and gh). Uses macOS's own /bin/sh, curl and ssh.
+#
+#   v4/tests/gce/v4-gce-test.sh --project bwgc-e2e --zone us-east1-b --account YOU@example.com
+#
+# Options:
+#   --images FILE     test image list (BWGCTEST_*=...) instead of fetching it
+#                     from the newest successful v4 workflow run with gh
+#   --only fresh|migrate   run one of the two scenarios
+#   --keep            leave everything up; clean later with --cleanup-only
+#   --cleanup-only ID delete what the run with that id created
+#
+# Every resource is named bwgctest-v4-<id>... and labelled bwgctest=<id>, and
+# is deleted when the script exits, whatever happened.
+#
+# APIs the project needs enabled: compute.googleapis.com iap.googleapis.com
+#   oslogin.googleapis.com storage.googleapis.com iam.googleapis.com
+# The run creates one service account, bwgctest-v4-<id>, with no project
+# roles (object creator on its own test bucket only), and deletes it.
+set -eu
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+V4=$ROOT/v4
+REPO=dadatuputi/bitwarden_gcloud
+BRANCH=claude/project-thread-i6xzrc
+VW_OLD=ghcr.io/dani-garcia/vaultwarden@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191
+PROJECT='' ZONE='' ACCOUNT='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID=''
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--project) PROJECT=$2; shift 2 ;;
+	--zone) ZONE=$2; shift 2 ;;
+	--account) ACCOUNT=$2; shift 2 ;;
+	--images) IMAGES=$2; shift 2 ;;
+	--only) ONLY=$2; shift 2 ;;
+	--keep) KEEP=1; shift ;;
+	--cleanup-only) CLEAN_ID=$2; shift 2 ;;
+	-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) echo "unknown argument: $1" >&2; exit 2 ;;
+	esac
+done
+[ -n "$PROJECT" ] && [ -n "$ZONE" ] && [ -n "$ACCOUNT" ] || { echo "--project, --zone and --account are required" >&2; exit 2; }
+[ "$PROJECT" = bwgc-e2e ] || { echo "this test runs only in the bwgc-e2e project" >&2; exit 2; }
+case "$ZONE" in us-central1-*) echo "pick a zone outside us-central1; the production vault lives there" >&2; exit 2 ;; esac
+case "$ONLY" in ""|fresh|migrate) ;; *) echo "--only takes fresh or migrate" >&2; exit 2 ;; esac
+REGION=${ZONE%-*}
+
+# Every gcloud this script or its children run goes to this project and account.
+export CLOUDSDK_CORE_PROJECT="$PROJECT" CLOUDSDK_CORE_ACCOUNT="$ACCOUNT" CLOUDSDK_COMPUTE_ZONE="$ZONE" \
+	CLOUDSDK_COMPUTE_REGION="$REGION" CLOUDSDK_CORE_DISABLE_PROMPTS=1
+g() { gcloud --project "$PROJECT" --account "$ACCOUNT" --quiet "$@"; }
+
+# --- reporting -------------------------------------------------------------------
+RUN=0 FAILED=0
+pass() { RUN=$((RUN + 1)); printf '  ok   %s\n' "$1"; }
+fail() { RUN=$((RUN + 1)); FAILED=$((FAILED + 1)); printf '  FAIL %s\n' "$1"; [ -z "${2:-}" ] || printf '       %s\n' "$2"; }
+expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3" "expected '$2', got '$1'"; fi; }
+expect_in() { case "$1" in *"$2"*) pass "$3" ;; *) fail "$3" "'$2' not in: $(printf '%s' "$1" | head -c 300)" ;; esac; }
+must() { d=$1; shift; if "$@"; then pass "$d"; else fail "$d"; exit 1; fi; }
+say() { printf '\n=== %s  (%s)\n' "$1" "$(date +%H:%M:%S)"; }
+
+# --- names ---------------------------------------------------------------------
+new_id() { printf '%s%s' "$(date -u +%m%d%H%M)" "$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')"; }
+ID=${CLEAN_ID:-$(new_id)}
+case "$ID" in *[!a-z0-9]*|"") echo "bad id: $ID" >&2; exit 2 ;; esac
+P=bwgctest-v4-$ID
+SA_EMAIL=$P@$PROJECT.iam.gserviceaccount.com
+BUCKET=$P
+WORK=$(mktemp -d)
+
+mine() { case "$1" in "$P"|"$P"-*) return 0 ;; *) echo "refusing to touch $1: not this run's" >&2; return 1 ;; esac; }
+del() { # del <what> <name> <gcloud args...>
+	what=$1; name=$2; shift 2
+	mine "$name" || return 0
+	echo "deleting $what $name"
+	g "$@" >/dev/null 2>&1 || echo "  could not delete $what $name" >&2
+}
+cleanup() {
+	say "Cleaning up $P"
+	for i in $(g compute instances list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
+		del instance "$i" compute instances delete "$i" --zone "$ZONE"
+	done
+	for d in $(g compute disks list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
+		del disk "$d" compute disks delete "$d" --zone "$ZONE"
+	done
+	for a in $(g compute addresses list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
+		del address "$a" compute addresses delete "$a" --region "$REGION"
+	done
+	for f in $(g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
+		del "firewall rule" "$f" compute firewall-rules delete "$f"
+	done
+	if g storage buckets describe "gs://$BUCKET" >/dev/null 2>&1; then
+		del bucket "$BUCKET" storage rm -r "gs://$BUCKET"
+	fi
+	if g iam service-accounts describe "$SA_EMAIL" >/dev/null 2>&1; then
+		del "service account" "$P" iam service-accounts delete "$SA_EMAIL"
+	fi
+	left=$(
+		g compute instances list --filter="name~^$P" --format='value(name)' 2>/dev/null
+		g compute disks list --filter="name~^$P" --format='value(name)' 2>/dev/null
+		g compute addresses list --filter="name~^$P" --format='value(name)' 2>/dev/null
+		g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null
+	)
+	if [ -n "$left" ]; then echo "LEFT BEHIND: $left" >&2; else echo "nothing left behind"; fi
+}
+if [ -n "$CLEAN_ID" ]; then cleanup; exit 0; fi
+
+finish() {
+	st=$?
+	if [ "$KEEP" -eq 1 ]; then echo "--keep: clean up with $0 --project $PROJECT --zone $ZONE --account $ACCOUNT --cleanup-only $ID"
+	else cleanup; fi
+	rm -rf "$WORK"
+	printf '\n%s: %d checks, %d failed\n' "$P" "$RUN" "$FAILED"
+	[ "$FAILED" -eq 0 ] || exit 1
+	exit "$st"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+
+# --- helpers ---------------------------------------------------------------------
+B() { cmd=$1; shift; ( cd "$WORK" && "$V4/bwgc.sh" "$cmd" --project "$PROJECT" --zone "$ZONE" --account "$ACCOUNT" --yes "$@" ); }
+on() { # on <instance> <command> [gcloud ssh flags]; stdin goes to the command
+	i=$1; c=$2; shift 2
+	if g compute ssh "$i" --zone "$ZONE" "$@" --command "$c" -- -o LogLevel=ERROR > "$WORK/out" 2>"$WORK/err"; then s=0; else s=$?; fi
+	tr -d '\r' < "$WORK/out"
+	return "$s"
+}
+on4() { on "$1" "$2" --tunnel-through-iap; }	# OS Login over IAP
+on3() { on "$1" "$2"; }				# v3: metadata key, port 22
+SLEEP=10
+wait_for() { # wait_for <what> <seconds> <command...>
+	what=$1; n=$(($2 / SLEEP)); shift 2
+	printf 'waiting for %s' "$what"
+	while [ "$n" -gt 0 ]; do
+		if "$@" >/dev/null 2>&1; then echo " ok"; return 0; fi
+		printf .; sleep "$SLEEP"; n=$((n - 1))
+	done
+	echo " timed out"; return 1
+}
+ip_of() { g compute instances describe "$1" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)'; }
+code() { # code <url> [curl args...]: HTTP status from this machine, 000 when refused
+	u=$1; shift
+	c=$(curl -sk --max-time 15 -o /dev/null -w '%{http_code}' "$@" "$u" 2>/dev/null) || true
+	printf '%s' "${c:-000}"
+}
+alive4() { [ "$(code "https://$DOMAIN/alive" --resolve "$DOMAIN:443:$1")" = 200 ]; }
+# Register an account through the API: the two-step flow, keys as fixtures.
+# The KDF iteration count marks the account: prelogin returns 600000 for an
+# address with no account.
+REGISTER='e=$1; it=$2; base=$3
+t=$(curl -s -X POST "$base/identity/accounts/register/send-verification-email" -H "Content-Type: application/json" -d "{\"email\":\"$e\",\"name\":\"t\"}")
+curl -s -o /dev/null -w "%{http_code}" -X POST "$base/identity/accounts/register/finish" -H "Content-Type: application/json" \
+ -d "{\"email\":\"$e\",\"emailVerificationToken\":\"$t\",\"masterPasswordHash\":\"fixture-not-a-hash-0000000000000000\",\"userSymmetricKey\":\"2.fx|fx|fx\",\"userAsymmetricKeys\":{\"publicKey\":\"fx\",\"encryptedPrivateKey\":\"2.fx|fx|fx\"},\"kdf\":0,\"kdfIterations\":$it}"'
+PRELOGIN='curl -s -X POST "$2/identity/accounts/prelogin" -H "Content-Type: application/json" -d "{\"email\":\"$1\"}"'
+
+# --- preflight -------------------------------------------------------------------
+say "Preflight: $P in $PROJECT ($ZONE) as $ACCOUNT"
+for t in gcloud curl ssh; do command -v "$t" >/dev/null 2>&1 || { echo "$t not found" >&2; exit 1; }; done
+g projects describe "$PROJECT" --format='value(projectId)' >/dev/null || { echo "$ACCOUNT cannot read $PROJECT" >&2; exit 1; }
+enabled=$(g services list --enabled --format='value(config.name)')
+missing=
+for api in compute.googleapis.com iap.googleapis.com oslogin.googleapis.com storage.googleapis.com iam.googleapis.com; do
+	printf '%s\n' "$enabled" | grep -qx "$api" || missing="$missing $api"
+done
+[ -z "$missing" ] || { echo "enable these APIs first: gcloud services enable$missing --project $PROJECT --account $ACCOUNT" >&2; exit 1; }
+pass "account, project and APIs"
+
+if [ -z "$IMAGES" ]; then
+	command -v gh >/dev/null 2>&1 || { echo "gh not found; pass --images FILE" >&2; exit 1; }
+	run=$(gh run list -R "$REPO" --workflow v4.yml --branch "$BRANCH" --event push --status success -L 1 --json databaseId --jq '.[0].databaseId')
+	[ -n "$run" ] || { echo "no successful v4 workflow run on $BRANCH" >&2; exit 1; }
+	IMAGES=$WORK/images.env
+	gh run view "$run" -R "$REPO" --log | tr -d '\r' | sed -n 's/.*@@v4test@@ //p' | sort -u > "$IMAGES"
+	echo "test images from run https://github.com/$REPO/actions/runs/$run"
+fi
+TAGBASE='' A='' Bimg='' BAD='' UNSIGNED='' SIGNER='' COMMIT='' EXPIRES=''
+while IFS= read -r line; do
+	v=${line#*=}
+	case "$line" in
+	BWGCTEST_TAG=ttl.sh/bwgctest-v4-*) TAGBASE=$v ;;
+	BWGCTEST_A=ttl.sh/*@sha256:*) A=$v ;;
+	BWGCTEST_B=ttl.sh/*@sha256:*) Bimg=$v ;;
+	BWGCTEST_BAD=ttl.sh/*@sha256:*) BAD=$v ;;
+	BWGCTEST_UNSIGNED=ttl.sh/*@sha256:*) UNSIGNED=$v ;;
+	BWGCTEST_SIGNER=*) SIGNER=$v ;;
+	BWGCTEST_COMMIT=*) COMMIT=$v ;;
+	BWGCTEST_EXPIRES=*) EXPIRES=$v ;;
+	esac
+done < "$IMAGES"
+[ -n "$TAGBASE" ] && [ -n "$A" ] && [ -n "$Bimg" ] && [ -n "$BAD" ] && [ -n "$UNSIGNED" ] && [ -n "$SIGNER" ] \
+	|| { echo "incomplete image list in $IMAGES" >&2; cat "$IMAGES" >&2; exit 1; }
+case "$SIGNER" in '^https://github\.com/dadatuputi/bitwarden_gcloud/\.github/workflows/v4\.yml@refs/heads/'*) ;; *) echo "unexpected signer: $SIGNER" >&2; exit 1 ;; esac
+now=$(date -u +%Y-%m-%dT%H:%MZ)
+[ -z "$EXPIRES" ] || expr "$now" \< "$EXPIRES" >/dev/null || { echo "the test images expired at $EXPIRES; rerun the v4 workflow" >&2; exit 1; }
+head=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)
+[ "$head" = "$COMMIT" ] || echo "note: this checkout is $head, the images were built from $COMMIT"
+pass "test images $TAGBASE (expire $EXPIRES)"
+
+COMMON="--tag $P --service-account $SA_EMAIL --bucket $BUCKET --bucket-retention-days 0 --labels bwgctest=$ID
+ --image $TAGBASE:a-24h --image-digest $A --signer $SIGNER --vaultwarden-delay-days 0"
+DOMAIN=vault-$ID.e2e.invalid
+
+# =================================================================================
+fresh() {
+	I=$P-fresh
+	say "Fresh install: $I"
+	# shellcheck disable=SC2086
+	must "bwgc.sh install" B install --name "$I" --disk-name "$I-data" --domain "$DOMAIN" --email internal \
+		--vaultwarden-digest "$VW_OLD" $COMMON
+	IP=$(ip_of "$I")
+
+	say "Host and containers"
+	cat > "$WORK/probe" <<'EOF'
+echo units $(systemctl is-active vaultwarden bwgc bwgc-firewall)
+echo timers $(systemctl is-active bwgc-update.timer bwgc-backup.timer bwgc-check.timer cos-update-reboot.timer)
+for c in vaultwarden bwgc; do
+	echo inspect-$c $(docker inspect $c --format '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}')
+	echo md-$c $(docker exec $c curl -s -m 5 -o /dev/null -w '%{http_code}' -H Metadata-Flavor:Google http://169.254.169.254/computeMetadata/v1/ || true)
+	echo dns-$c $(docker exec $c curl -s -m 10 -o /dev/null -w '%{http_code}' https://ghcr.io/v2/ || true)
+done
+echo md-host $(curl -s -m 5 -o /dev/null -w '%{http_code}' -H Metadata-Flavor:Google http://169.254.169.254/computeMetadata/v1/instance/id)
+echo vw $(docker inspect vaultwarden --format '{{.Config.Image}}')
+echo version $(docker exec bwgc cat /etc/bwgc-version)
+echo ports $(ss -Hltn | awk '$4 !~ /^(127\.|\[::1\])/ {n = split($4, a, ":"); print a[n]}' | sort -un | tr '\n' ' ')
+EOF
+	out=$(on4 "$I" 'sudo sh -s' < "$WORK/probe")
+	field() { printf '%s\n' "$out" | sed -n "s/^$1 //p"; }
+	expect "$(field units)" "active active active" "vaultwarden, bwgc and the firewall unit are active"
+	expect "$(field timers)" "active active active active" "update, backup, check and reboot timers are active"
+	expect "$(field inspect-vaultwarden)" "1000:1000 true [ALL] [no-new-privileges]" "vaultwarden: uid 1000, read-only, no capabilities"
+	expect "$(field inspect-bwgc)" "1000:1000 true [ALL] [no-new-privileges]" "bwgc: uid 1000, read-only, no capabilities"
+	expect "$(field md-vaultwarden)" 000 "vaultwarden cannot reach the metadata server"
+	expect "$(field md-bwgc)" 000 "bwgc cannot reach the metadata server"
+	expect "$(field md-host)" 200 "the host still reaches the metadata server"
+	expect "$(field dns-vaultwarden)" 401 "vaultwarden resolves names and reaches the internet"
+	expect "$(field dns-bwgc)" 401 "bwgc resolves names and reaches the internet"
+	expect "$(field vw)" "$VW_OLD" "vaultwarden runs the pinned digest"
+	expect "$(field version)" a "bwgc runs image A"
+	expect "$(field ports)" "22 80 443 " "listening on 22, 80 and 443 only"
+
+	say "From outside"
+	curl -sk --max-time 15 -D "$WORK/h" -o /dev/null --resolve "$DOMAIN:443:$IP" "https://$DOMAIN/" || true
+	expect_in "$(tr 'A-Z' 'a-z' < "$WORK/h")" "strict-transport-security: max-age=" "HSTS from outside"
+	if grep -qi '^server:' "$WORK/h"; then fail "no Server header"; else pass "no Server header"; fi
+	expect "$(code "https://$DOMAIN/alive" --resolve "$DOMAIN:443:$IP")" 200 "https /alive by name"
+	expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "http redirects to https"
+	expect "$(code "https://$IP/")" 000 "https by bare address is refused"
+	expect "$(code "http://$IP/")" 000 "http by bare address is dropped"
+	expect "$(code "http://$IP:8080/")" 000 "nothing else reachable (8080)"
+
+	md=$(g compute instances describe "$I" --zone "$ZONE" --format='value(metadata.items.enable-oslogin,metadata.items.block-project-ssh-keys,metadata.items.cos-update-strategy,shieldedInstanceConfig.enableSecureBoot,serviceAccounts[0].email)' | tr '\t' ' ')
+	expect "$md" "TRUE TRUE update_enabled True $SA_EMAIL" "OS Login, no project keys, COS updates, Secure Boot, own service account"
+	roles=$(g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$SA_EMAIL" --format='value(bindings.role)')
+	expect "$roles" "" "the instance's service account has no project roles"
+	addr=$(g compute addresses list --filter="address=$IP" --format='value(name)')
+	expect "$addr" "$I-ip" "the address is reserved"
+
+	say "Seed"
+	E1=a-$ID@example.test E2=b-$ID@example.test
+	r=$(printf '%s\n' "$REGISTER" | on4 "$I" "sudo docker exec -i vaultwarden sh -s $E1 612345 http://localhost:8080")
+	expect "$r" 200 "account registered"
+	on4 "$I" "sudo sh -c 'mkdir -p /mnt/disks/bwgc/data/attachments/v4test && echo $ID > /mnt/disks/bwgc/data/attachments/v4test/marker && chown -R 1000:1000 /mnt/disks/bwgc/data/attachments'" >/dev/null
+	prelogin() { printf '%s\n' "$PRELOGIN" | on4 "$I" "sudo docker exec -i vaultwarden sh -s $1 http://localhost:8080"; }
+	expect_in "$(prelogin "$E1")" 612345 "the account is in the vault"
+
+	say "Backup to the bucket"
+	must "bwgc-backup.service runs" on4 "$I" 'sudo systemctl start bwgc-backup.service'
+	obj=$(g storage ls "gs://$BUCKET/**" | head -1)
+	case "$obj" in gs://*/bwgc-*.tar.gz) pass "backup uploaded: $obj" ;; *) fail "backup uploaded" "got '$obj'" ;; esac
+	name=${obj#gs://"$BUCKET"/}
+	enc=$(printf '%s' "$name" | sed 's#/#%2F#g')
+	out=$(on4 "$I" "set +e; tok=\$(curl -s -H Metadata-Flavor:Google http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token | sed -n 's/.*\"access_token\":\"\\([^\"]*\\)\".*/\\1/p')
+echo put \$(echo x | curl -s -o /dev/null -w %{http_code} -X POST -H \"Authorization: Bearer \$tok\" --data-binary @- 'https://storage.googleapis.com/upload/storage/v1/b/$BUCKET/o?uploadType=media&ifGenerationMatch=0&name=$enc')
+echo get \$(curl -s -o /dev/null -w %{http_code} -H \"Authorization: Bearer \$tok\" 'https://storage.googleapis.com/storage/v1/b/$BUCKET/o/$enc?alt=media')
+echo list \$(curl -s -o /dev/null -w %{http_code} -H \"Authorization: Bearer \$tok\" 'https://storage.googleapis.com/storage/v1/b/$BUCKET/o')
+echo del \$(curl -s -o /dev/null -w %{http_code} -X DELETE -H \"Authorization: Bearer \$tok\" 'https://storage.googleapis.com/storage/v1/b/$BUCKET/o/$enc')")
+	expect "$(field put)" 412 "the instance cannot overwrite a backup"
+	expect "$(field get)" 403 "the instance cannot read backups"
+	expect "$(field list)" 403 "the instance cannot list backups"
+	expect "$(field del)" 403 "the instance cannot delete backups"
+
+	say "Restore"
+	r=$(printf '%s\n' "$REGISTER" | on4 "$I" "sudo docker exec -i vaultwarden sh -s $E2 623456 http://localhost:8080")
+	expect "$r" 200 "a second account registered after the backup"
+	on4 "$I" 'sudo rm -rf /mnt/disks/bwgc/data/attachments/v4test' >/dev/null
+	must "bwgc.sh restore from the bucket" B restore --instance "$I" --from "$obj"
+	expect_in "$(prelogin "$E1")" 612345 "restored: the first account is back"
+	case "$(prelogin "$E2")" in *623456*) fail "restored: the later account is gone" ;; *) pass "restored: the later account is gone" ;; esac
+	expect "$(on4 "$I" 'sudo cat /mnt/disks/bwgc/data/attachments/v4test/marker')" "$ID" "restored: the attachment is back"
+	expect "$(code "https://$DOMAIN/alive" --resolve "$DOMAIN:443:$IP")" 200 "restored: served from outside"
+
+	say "Vaultwarden update (delay 0)"
+	on4 "$I" 'sudo systemctl start bwgc-update.service' >/dev/null || true
+	vw=$(on4 "$I" 'sudo docker inspect vaultwarden --format {{.Config.Image}}')
+	case "$vw" in ghcr.io/dani-garcia/vaultwarden@sha256:*) [ "$vw" != "$VW_OLD" ] && pass "vaultwarden moved to $vw" || fail "vaultwarden updated" "still $vw" ;; *) fail "vaultwarden updated" "$vw" ;; esac
+	expect_in "$(prelogin "$E1")" 612345 "the account survives the update"
+	expect "$(on4 "$I" 'sudo ls /mnt/disks/bwgc/state/last-update-ok >/dev/null && echo yes')" yes "the update recorded success"
+
+	setimg() { on4 "$I" "sudo sed -i 's#^BWGC_IMAGE=.*#BWGC_IMAGE='\\''$TAGBASE:$1-24h'\\''#' /var/lib/bwgc/config && sudo grep -c '$1-24h' /var/lib/bwgc/config"; }
+	upd() { on4 "$I" 'sudo systemctl start bwgc-update.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/bwgc.digest'; }
+
+	say "bwgc update A to B"
+	expect "$(setimg b)" 1 "image tag set to b"
+	expect "$(upd)" "$Bimg" "bwgc runs B"
+	expect "$(on4 "$I" 'sudo docker exec bwgc cat /etc/bwgc-version')" b "B is serving"
+	expect "$(code "https://$DOMAIN/alive" --resolve "$DOMAIN:443:$IP")" 200 "served from outside on B"
+
+	say "A broken image goes back"
+	setimg bad >/dev/null
+	expect "$(upd)" "$Bimg" "BAD was reverted to B"
+	expect "$(on4 "$I" 'sudo cat /mnt/disks/bwgc/state/rejected')" "$BAD" "BAD is remembered as rejected"
+	expect "$(code "https://$DOMAIN/alive" --resolve "$DOMAIN:443:$IP")" 200 "served from outside after the revert"
+
+	say "An unsigned image is refused"
+	setimg unsigned >/dev/null
+	expect "$(upd)" "$Bimg" "UNSIGNED was not adopted"
+	expect_in "$(on4 "$I" 'sudo journalctl -u bwgc-update.service --no-pager -n 30')" "REFUSED $UNSIGNED" "the refusal is logged"
+
+	say "Reboot"
+	boot=$(on4 "$I" 'cat /proc/sys/kernel/random/boot_id')
+	on4 "$I" 'sudo systemctl reboot' >/dev/null 2>&1 || true
+	sleep 30
+	rebooted() { b=$(on4 "$I" 'cat /proc/sys/kernel/random/boot_id'); [ -n "$b" ] && [ "$b" != "$boot" ]; }
+	must "the instance came back" wait_for "the reboot" 300 rebooted
+	must "the vault is served after the reboot" wait_for "the vault" 300 alive4 "$IP"
+	cat > "$WORK/probe" <<'EOF'
+echo units $(systemctl is-active vaultwarden bwgc bwgc-firewall)
+echo md $(docker exec vaultwarden curl -s -m 5 -o /dev/null -w '%{http_code}' http://169.254.169.254/ || true)
+EOF
+	out=$(on4 "$I" 'sudo sh -s' < "$WORK/probe")
+	expect "$(field units)" "active active active" "units active after the reboot"
+	expect "$(field md)" 000 "metadata still blocked after the reboot"
+	expect_in "$(prelogin "$E1")" 612345 "the account survives the reboot"
+
+	say "Weekly check"
+	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
+	expect "$out" "bwgc check: all good" "the check finds nothing wrong"
+}
+
+# =================================================================================
+migrate() {
+	V3=$P-v3 M4=$P-mig D3=$P-v3data
+	say "v3 install: $V3"
+	family=$(g compute images list --project cos-cloud --filter='family~^cos-[0-9]+-lts$' --format='value(family)' | sort -t- -k2 -n | tail -1)
+	myip=$(curl -s --max-time 10 https://checkip.amazonaws.com | tr -d '\n')
+	case "$myip" in *.*.*.*) ;; *) echo "could not find this machine's address for the ssh rule" >&2; exit 1 ;; esac
+	must "ssh rule for this machine only" g compute firewall-rules create "$P-v3-ssh" --allow tcp:22 --source-ranges "$myip/32" --target-tags "$P-v3" --format=none
+	must "v3 instance created" g compute instances create "$V3" --zone "$ZONE" --machine-type e2-micro \
+		--image-family "$family" --image-project cos-cloud --boot-disk-size 10GB --boot-disk-type pd-standard \
+		--tags "$P-v3,$P" --labels "bwgctest=$ID" --metadata enable-oslogin=FALSE,block-project-ssh-keys=TRUE \
+		--no-service-account --no-scopes --format=none
+	sshok() { [ "$(on3 "$V3" 'echo up')" = up ]; }
+	must "ssh to the v3 instance" wait_for "ssh" 300 sshok
+	SMTP_PW='pa ss"w$rd#1'
+	printf '%s\n' "SMTP_PASSWORD='$SMTP_PW'" > "$WORK/env-extra"
+	on3 "$V3" "set -e; git clone -q https://github.com/$REPO ~/bitwarden_gcloud; cd ~/bitwarden_gcloud; cp .env.template .env
+sed -i 's/^DOMAIN=.*/DOMAIN=$DOMAIN/; s/^EMAIL=.*/EMAIL=internal/' .env
+printf '\nBACKUP=local\nSIGNUPS_ALLOWED=true\nSMTP_HOST=smtp.example.com\n' >> .env" >/dev/null
+	on3 "$V3" 'cat >> ~/bitwarden_gcloud/.env' < "$WORK/env-extra"
+	on3 "$V3" 'cd ~/bitwarden_gcloud && sh utilities/install-alias.sh >/dev/null && . ~/.bwgc-compose.sh && docker-compose up -d >/dev/null 2>&1' || true
+	v3alive() { [ "$(on3 "$V3" 'docker exec backup curl -s -o /dev/null -w %{http_code} http://bitwarden:80/alive')" = 200 ]; }
+	must "v3 vault up" wait_for "the v3 vault" 420 v3alive
+	expect "$(on3 "$V3" 'docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" | grep ^SMTP_PASSWORD=')" "SMTP_PASSWORD=$SMTP_PW" "v3 container has the awkward password"
+	E3=c-$ID@example.test
+	r=$(printf '%s\n' "$REGISTER" | on3 "$V3" "docker exec -i backup sh -s $E3 634567 http://bitwarden:80")
+	expect "$r" 200 "v3 account registered"
+	on3 "$V3" "sudo sh -c 'mkdir -p ~/bitwarden_gcloud/bitwarden/attachments/v4test; echo $ID > ~/bitwarden_gcloud/bitwarden/attachments/v4test/marker'" >/dev/null
+
+	say "v3 onto a data disk (utilities/migrate-to-data-disk.sh)"
+	must "migrate-to-data-disk.sh" sh -c "cd '$WORK' && '$ROOT/utilities/migrate-to-data-disk.sh' --instance '$V3' --zone '$ZONE' --disk-name '$D3' --yes >'$WORK/m2dd.log' 2>&1" \
+		|| { tail -20 "$WORK/m2dd.log"; exit 1; }
+	must "v3 vault up on the data disk" wait_for "the v3 vault" 300 v3alive
+	IP3=$(ip_of "$V3")
+
+	say "v3 to v4 (bwgc.sh migrate)"
+	# shellcheck disable=SC2086
+	must "bwgc.sh migrate" B migrate --instance "$V3" --name "$M4" $COMMON
+	expect "$(ip_of "$M4")" "$IP3" "v4 took over the v3 address"
+	expect "$(g compute instances describe "$V3" --zone "$ZONE" --format='value(status)')" TERMINATED "the v3 instance is stopped, not deleted"
+	if ls "$WORK"/bwgc-backups/v3-before-v4-*.tar.gz >/dev/null 2>&1; then pass "the pre-migration backup was downloaded"; else fail "the pre-migration backup was downloaded"; fi
+	must "v4 serves the migrated vault" wait_for "the vault" 300 alive4 "$IP3"
+	out=$(printf '%s\n' "$PRELOGIN" | on4 "$M4" "sudo docker exec -i vaultwarden sh -s $E3 http://localhost:8080")
+	expect_in "$out" 634567 "migrated: the account is there"
+	expect "$(on4 "$M4" 'sudo cat /mnt/disks/bwgc/data/attachments/v4test/marker')" "$ID" "migrated: the attachment is there"
+	expect "$(on4 "$M4" 'sudo grep ^SMTP_PASSWORD= /mnt/disks/bwgc/vaultwarden.env')" "SMTP_PASSWORD=$SMTP_PW" "migrated: the awkward password is byte for byte"
+	expect "$(on4 "$M4" 'sudo docker exec vaultwarden printenv SMTP_PASSWORD')" "$SMTP_PW" "migrated: vaultwarden sees the same password"
+	expect "$(on4 "$M4" 'sudo grep ^DOMAIN= /mnt/disks/bwgc/bwgc.env')" "DOMAIN=$DOMAIN" "migrated: the domain carried over"
+
+	say "Rollback to v3"
+	must "bwgc.sh rollback" B rollback --instance "$M4" --to "$V3"
+	expect "$(g compute instances describe "$M4" --zone "$ZONE" --format='value(status)')" TERMINATED "v4 is stopped"
+	expect "$(ip_of "$V3")" "$IP3" "v3 has its address back"
+	must "v3 vault up again" wait_for "the v3 vault" 420 v3alive
+	out=$(printf '%s\n' "$PRELOGIN" | on3 "$V3" "docker exec -i backup sh -s $E3 http://bitwarden:80")
+	expect_in "$out" 634567 "rolled back: the account is there"
+	expect "$(on3 "$V3" 'sudo cat /mnt/disks/bwgc/bitwarden_gcloud/bitwarden/attachments/v4test/marker')" "$ID" "rolled back: the attachment is there"
+}
+
+case "$ONLY" in
+fresh) fresh ;;
+migrate) migrate ;;
+*) fresh; migrate ;;
+esac

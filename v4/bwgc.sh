@@ -1,0 +1,651 @@
+#!/bin/sh
+# bitwarden_gcloud v4. Run from Cloud Shell, or anywhere gcloud is signed in.
+#
+#   bwgc.sh install    --domain vault.example.com --email you@example.com
+#   bwgc.sh migrate    --instance OLD          v3 data-disk install to v4
+#   bwgc.sh rollback   --instance NEW --to OLD  back to the v3 instance
+#   bwgc.sh restore    --instance NAME --from gs://BUCKET/OBJECT | FILE
+#   bwgc.sh upgrade-os --instance NAME         newest COS, newest host config
+#   bwgc.sh status     --instance NAME
+#   bwgc.sh env        --instance NAME [--bwgc] show | set KEY=VALUE... | unset KEY...
+#   bwgc.sh print-cloud-config [install options]
+#
+# Common options: --project P --zone Z --account A --yes --no-iap
+set -eu
+
+V4_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+export V4_DIR
+. "$V4_DIR/lib-cloud-config.sh"
+
+# Published defaults. The image name is a placeholder until it is decided.
+BWGC_IMAGE=ghcr.io/dadatuputi/bitwarden_gcloud:4
+BWGC_SIGNER='^https://github\.com/dadatuputi/bitwarden_gcloud/\.github/workflows/v4\.yml@refs/(heads/master|tags/v4\.)'
+VW_IMAGE=ghcr.io/dani-garcia/vaultwarden:latest-alpine
+VW_DELAY_DAYS=3
+VW_INITIAL=
+BWGC_INITIAL=
+MOUNT=/mnt/disks/bwgc
+REBOOT_TIME=06:00
+BACKUP_TIME=02:00
+BACKUP_KEEP=7
+BACKUP_RETENTION_DAYS=90
+BACKUP_PREFIX=
+BACKUP_AGE_RECIPIENT=
+ACME_CA=
+DOMAIN=
+EMAIL=
+
+PROJECT=
+ZONE=
+ACCOUNT=
+ASSUME_YES=0
+IAP=1
+NAME=
+INSTANCE=
+TO_INSTANCE=
+DISK_NAME=
+DISK_SIZE=15GB
+TAG=bwgc
+SA=
+BUCKET=
+NO_BUCKET=0
+BUCKET_RETENTION_DAYS=30
+STATIC_IP=1
+LABELS=
+IMAGE_FAMILY=
+FROM=
+AGE_IDENTITY=
+DROP_TUNNEL=0
+DROP_BACKUP_METHOD=0
+DELETE_OLD=0
+ENV_TARGET=vaultwarden
+
+say() { printf '\n=== %s\n' "$*"; }
+die() { printf 'bwgc.sh: %s\n' "$*" >&2; exit 1; }
+confirm() {
+	[ "$ASSUME_YES" -eq 1 ] && return 0
+	printf '%s [y/N] ' "$1"
+	read -r a </dev/tty || a=
+	case "$a" in y|Y|yes) ;; *) die "stopped" ;; esac
+}
+
+gc() { gcloud ${PROJECT:+--project "$PROJECT"} ${ACCOUNT:+--account "$ACCOUNT"} --quiet "$@"; }
+
+vm() { # vm <instance> <command>; stdin goes to the command
+	if [ "$IAP" -eq 1 ]; then
+		gc compute ssh "$1" --zone "$ZONE" --tunnel-through-iap --command "$2" -- -o LogLevel=ERROR
+	else
+		gc compute ssh "$1" --zone "$ZONE" --command "$2" -- -o LogLevel=ERROR
+	fi
+}
+vm_old() { # v3 instances: no OS Login, port 22 on their own address
+	gc compute ssh "$1" --zone "$ZONE" --command "$2" -- -o LogLevel=ERROR
+}
+
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+CMD=${1:-}; [ $# -gt 0 ] && shift
+case "$CMD" in -h|--help|"") usage ;; esac
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--project) PROJECT=$2; shift 2 ;;
+	--zone) ZONE=$2; shift 2 ;;
+	--account) ACCOUNT=$2; shift 2 ;;
+	--yes) ASSUME_YES=1; shift ;;
+	--no-iap) IAP=0; shift ;;
+	--name) NAME=$2; shift 2 ;;
+	--instance) INSTANCE=$2; shift 2 ;;
+	--to) TO_INSTANCE=$2; shift 2 ;;
+	--domain) DOMAIN=$2; shift 2 ;;
+	--email) EMAIL=$2; shift 2 ;;
+	--acme-ca) ACME_CA=$2; shift 2 ;;
+	--disk-name) DISK_NAME=$2; shift 2 ;;
+	--disk-size) DISK_SIZE=$2; shift 2 ;;
+	--tag) TAG=$2; shift 2 ;;
+	--service-account) SA=$2; shift 2 ;;
+	--bucket) BUCKET=$2; shift 2 ;;
+	--no-bucket) NO_BUCKET=1; shift ;;
+	--bucket-retention-days) BUCKET_RETENTION_DAYS=$2; shift 2 ;;
+	--backup-days) BACKUP_RETENTION_DAYS=$2; shift 2 ;;
+	--backup-keep) BACKUP_KEEP=$2; shift 2 ;;
+	--backup-time) BACKUP_TIME=$2; shift 2 ;;
+	--age-recipient) BACKUP_AGE_RECIPIENT=$2; shift 2 ;;
+	--no-static-ip) STATIC_IP=0; shift ;;
+	--labels) LABELS=$2; shift 2 ;;
+	--image-family) IMAGE_FAMILY=$2; shift 2 ;;
+	--reboot-time) REBOOT_TIME=$2; shift 2 ;;
+	--image) BWGC_IMAGE=$2; shift 2 ;;
+	--image-digest) BWGC_INITIAL=$2; shift 2 ;;
+	--signer) BWGC_SIGNER=$2; shift 2 ;;
+	--vaultwarden-image) VW_IMAGE=$2; shift 2 ;;
+	--vaultwarden-digest) VW_INITIAL=$2; shift 2 ;;
+	--vaultwarden-delay-days) VW_DELAY_DAYS=$2; shift 2 ;;
+	--from) FROM=$2; shift 2 ;;
+	--age-identity) AGE_IDENTITY=$2; shift 2 ;;
+	--drop-tunnel) DROP_TUNNEL=1; shift ;;
+	--drop-backup-method) DROP_BACKUP_METHOD=1; shift ;;
+	--delete-old) DELETE_OLD=1; shift ;;
+	--bwgc) ENV_TARGET=bwgc; shift ;;
+	--) shift; break ;;
+	-h|--help) usage ;;
+	-*) die "unknown option: $1" ;;
+	*) break ;;
+	esac
+done
+
+[ "$CMD" = print-cloud-config ] || command -v gcloud >/dev/null 2>&1 || die "gcloud not found; run this from Cloud Shell"
+[ -n "$PROJECT" ] || PROJECT=$(gcloud config get-value project 2>/dev/null || true)
+[ -n "$PROJECT" ] || [ "$CMD" = print-cloud-config ] || die "no project: pass --project"
+
+valid() { # valid <what> <value> <pattern>
+	case "$2" in $3) return 0 ;; esac
+	die "$1 is not valid: $2"
+}
+valid_name() { case "$2" in [a-z]*) ;; *) die "$1 must start with a letter: $2" ;; esac
+	case "$2" in *[!a-z0-9-]*) die "$1 takes lowercase letters, digits and hyphens: $2" ;; esac; }
+need_zone() { [ -n "$ZONE" ] || die "pass --zone"; REGION=${ZONE%-*}; }
+
+# --- images -----------------------------------------------------------------
+# Tag to digest through the registry API, so nothing needs docker or cosign here.
+resolve_digest() { # resolve_digest <registry/name:tag> -> registry/name@sha256:...
+	ref=$1; host=${ref%%/*}; rest=${ref#*/}; name=${rest%:*}; tag=${rest##*:}
+	accept='application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json'
+	url="https://$host/v2/$name/manifests/$tag"
+	hdrs=$(curl -sSI --max-time 30 -H "Accept: $accept" "$url") || return 1
+	auth=
+	if printf '%s' "$hdrs" | head -1 | grep -q ' 401'; then
+		chal=$(printf '%s' "$hdrs" | tr -d '\r' | sed -n 's/^[Ww][Ww][Ww]-[Aa]uthenticate: *Bearer *//p')
+		realm=$(printf '%s' "$chal" | sed -n 's/.*realm="\([^"]*\)".*/\1/p')
+		service=$(printf '%s' "$chal" | sed -n 's/.*service="\([^"]*\)".*/\1/p')
+		token=$(curl -sS --max-time 30 "$realm?service=$service&scope=repository:$name:pull" \
+			| sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p')
+		auth="Authorization: Bearer $token"
+		hdrs=$(curl -sSI --max-time 30 -H "Accept: $accept" -H "$auth" "$url") || return 1
+	fi
+	d=$(printf '%s' "$hdrs" | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p')
+	case "$d" in sha256:????????????????????????????????????????????????????????????????) ;; *) return 1 ;; esac
+	printf '%s/%s@%s\n' "$host" "$name" "$d"
+}
+
+# --- COS --------------------------------------------------------------------
+newest_cos_family() {
+	gc compute images list --project cos-cloud --filter='family~^cos-[0-9]+-lts$' \
+		--format='value(family)' 2>/dev/null | sort -u -t- -k2,2nr | while IFS= read -r fam; do
+		if gc compute images describe-from-family "$fam" --project cos-cloud --zone "$ZONE" \
+			--format='value(name)' >/dev/null 2>&1; then printf '%s\n' "$fam"; break; fi
+	done
+}
+
+# --- settings kept in instance metadata ----------------------------------------
+SETTINGS_KEYS="DISK_NAME MOUNT REBOOT_TIME DOMAIN EMAIL ACME_CA BWGC_IMAGE BWGC_SIGNER VW_IMAGE VW_DELAY_DAYS BACKUP_BUCKET BACKUP_PREFIX BACKUP_KEEP BACKUP_RETENTION_DAYS BACKUP_TIME BACKUP_AGE_RECIPIENT TAG"
+emit_settings() {
+	for k in $SETTINGS_KEYS; do eval "v=\${$k:-}"; printf '%s=%s\n' "$k" "$(sq "$v")"; done
+}
+load_settings() { # load_settings <instance>
+	s=$(gc compute instances describe "$1" --zone "$ZONE" --format='value(metadata.items.bwgc-settings)') \
+		|| die "could not read $1"
+	[ -n "$s" ] || die "$1 has no bwgc-settings metadata: not a v4 instance"
+	for k in $SETTINGS_KEYS; do
+		v=$(printf '%s\n' "$s" | sed -n "s/^$k='\(.*\)'\$/\1/p" | sed "s/'\\\\''/'/g")
+		eval "$k=\$v"
+	done
+}
+
+# --- shared resources ----------------------------------------------------------
+ensure_sa() {
+	[ -n "$SA" ] || SA="bwgc-vault@$PROJECT.iam.gserviceaccount.com"
+	if gc iam service-accounts describe "$SA" >/dev/null 2>&1; then
+		echo "service account $SA exists"
+	else
+		gc iam service-accounts create "${SA%%@*}" --display-name "bitwarden_gcloud vault (no project roles)" >/dev/null
+		echo "created service account $SA, with no project roles"
+	fi
+}
+
+ensure_bucket() {
+	if [ "$NO_BUCKET" -eq 1 ]; then BACKUP_BUCKET=; return 0; fi
+	[ -n "$BUCKET" ] || BUCKET="bwgc-backups-$PROJECT"
+	BACKUP_BUCKET=$BUCKET
+	if gc storage buckets describe "gs://$BUCKET" >/dev/null 2>&1; then
+		echo "bucket gs://$BUCKET exists; leaving its settings alone"
+	else
+		gc storage buckets create "gs://$BUCKET" --location "$REGION" --default-storage-class STANDARD \
+			--uniform-bucket-level-access --public-access-prevention \
+			${BUCKET_RETENTION_DAYS:+$( [ "$BUCKET_RETENTION_DAYS" -gt 0 ] && echo "--retention-period ${BUCKET_RETENTION_DAYS}d")} >/dev/null
+		lc=$(mktemp)
+		printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":%s}}]}\n' "$BACKUP_RETENTION_DAYS" > "$lc"
+		gc storage buckets update "gs://$BUCKET" --lifecycle-file "$lc" >/dev/null
+		rm -f "$lc"
+		echo "created gs://$BUCKET in $REGION: deletes after $BACKUP_RETENTION_DAYS days, nothing deletable for $BUCKET_RETENTION_DAYS"
+	fi
+	gc storage buckets add-iam-policy-binding "gs://$BUCKET" --member "serviceAccount:$SA" \
+		--role roles/storage.objectCreator >/dev/null
+	echo "$SA can create objects in gs://$BUCKET and nothing else"
+}
+
+ensure_firewall() {
+	if ! gc compute firewall-rules describe "$TAG-allow-web" >/dev/null 2>&1; then
+		gc compute firewall-rules create "$TAG-allow-web" --allow tcp:80,tcp:443 \
+			--source-ranges 0.0.0.0/0 --target-tags "$TAG" >/dev/null
+		echo "created firewall rule $TAG-allow-web (80, 443)"
+	fi
+	if ! gc compute firewall-rules describe "$TAG-allow-iap-ssh" >/dev/null 2>&1; then
+		gc compute firewall-rules create "$TAG-allow-iap-ssh" --allow tcp:22 \
+			--source-ranges 35.235.240.0/20 --target-tags "$TAG" >/dev/null
+		echo "created firewall rule $TAG-allow-iap-ssh (22 from Google's IAP range only)"
+	fi
+}
+
+ensure_address() { # ensure_address <name> -> sets ADDRESS
+	ADDRESS=
+	[ "$STATIC_IP" -eq 1 ] || return 0
+	if ! gc compute addresses describe "$1" --region "$REGION" >/dev/null 2>&1; then
+		gc compute addresses create "$1" --region "$REGION" >/dev/null
+	fi
+	ADDRESS=$1
+}
+
+resolve_images() {
+	if [ -z "$BWGC_INITIAL" ]; then
+		BWGC_INITIAL=$(resolve_digest "$BWGC_IMAGE") || die "could not resolve $BWGC_IMAGE"
+	fi
+	case "$BWGC_INITIAL" in *@sha256:*) ;; *) die "--image-digest takes repo@sha256:..." ;; esac
+	echo "bwgc image $BWGC_INITIAL"
+}
+
+write_cloud_config() { # -> CC SETTINGS files
+	CC=$(mktemp); SETTINGS=$(mktemp)
+	emit_v4_cloud_config > "$CC"
+	emit_settings > "$SETTINGS"
+}
+
+create_instance() { # create_instance <name> <extra metadata k=v,...>
+	gc compute instances create "$1" --zone "$ZONE" --machine-type e2-micro \
+		--image-family "$IMAGE_FAMILY" --image-project cos-cloud \
+		--boot-disk-size 10GB --boot-disk-type pd-standard \
+		--disk "name=$DISK_NAME,device-name=$DISK_NAME,mode=rw,boot=no" \
+		--metadata-from-file "user-data=$CC,bwgc-settings=$SETTINGS" \
+		--metadata "enable-oslogin=TRUE,block-project-ssh-keys=TRUE,cos-update-strategy=update_enabled,google-logging-enabled=false${2:+,$2}" \
+		--service-account "$SA" --scopes https://www.googleapis.com/auth/devstorage.read_write \
+		--tags "$TAGS" ${ADDRESS:+--address "$ADDRESS"} ${LABELS:+--labels "$LABELS"} \
+		--shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring >/dev/null
+	echo "created $1 on $IMAGE_FAMILY"
+}
+
+wait_ready() { # wait_ready <instance>
+	printf 'waiting for %s' "$1"
+	i=0
+	while [ $i -lt "${BWGC_WAIT_TRIES:-60}" ]; do
+		if out=$(vm "$1" 'sudo sh -c ". /var/lib/bwgc/lib.sh; echo \$(systemctl is-active vaultwarden bwgc) \$(healthy bwgc && echo 200)"' 2>/dev/null | tr -d '\r'); then
+			case "$out" in "active active 200") printf ' ready\n'; return 0 ;; esac
+		fi
+		printf '.'; sleep "${BWGC_WAIT_SLEEP:-10}"; i=$((i + 1))
+	done
+	printf ' not ready (%s)\n' "${out:-no answer}"
+	return 1
+}
+
+# --- install -----------------------------------------------------------------
+cmd_install() {
+	need_zone
+	[ -n "$DOMAIN" ] || die "pass --domain"
+	[ -n "$EMAIL" ] || die "pass --email (an address for Let's Encrypt, or 'internal')"
+	valid domain "$DOMAIN" '*.*'
+	case "$DOMAIN" in *[!A-Za-z0-9.-]*) die "domain is not valid: $DOMAIN" ;; esac
+	[ -n "$NAME" ] || NAME=bwgc
+	valid_name name "$NAME"; valid_name tag "$TAG"
+	[ -n "$DISK_NAME" ] || DISK_NAME="$NAME-data"
+	gc compute instances describe "$NAME" --zone "$ZONE" >/dev/null 2>&1 && die "instance $NAME already exists"
+	gc compute disks describe "$DISK_NAME" --zone "$ZONE" >/dev/null 2>&1 && die "disk $DISK_NAME already exists"
+	[ -n "$IMAGE_FAMILY" ] || IMAGE_FAMILY=$(newest_cos_family)
+	[ -n "$IMAGE_FAMILY" ] || die "no cos-*-lts image found for $ZONE"
+	resolve_images
+	cat <<EOF
+
+Installing bitwarden_gcloud v4 in $PROJECT ($ZONE):
+  instance   $NAME (e2-micro, $IMAGE_FAMILY), data disk $DISK_NAME ($DISK_SIZE)
+  vault      https://$DOMAIN
+  backups    ${BUCKET:-$( [ "$NO_BUCKET" -eq 1 ] && echo "local only" || echo "gs://bwgc-backups-$PROJECT")}
+  ssh        OS Login through IAP only
+EOF
+	confirm "Continue?"
+	say "Service account, bucket, firewall"
+	ensure_sa; ensure_bucket; ensure_firewall
+	ensure_address "$NAME-ip"
+	say "Data disk and instance"
+	gc compute disks create "$DISK_NAME" --zone "$ZONE" --size "$DISK_SIZE" --type pd-standard \
+		${LABELS:+--labels "$LABELS"} >/dev/null
+	TAGS=$TAG
+	write_cloud_config
+	create_instance "$NAME" ""
+	rm -f "$CC" "$SETTINGS"
+	ip=$(gc compute instances describe "$NAME" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
+	wait_ready "$NAME" || die "the vault did not come up; see: $0 status --instance $NAME --zone $ZONE"
+	cat <<EOF
+
+Installed. Point an A record for $DOMAIN at $ip.
+Settings such as ADMIN_TOKEN and SMTP_* go in with:
+    $0 env --instance $NAME --zone $ZONE set SMTP_HOST=smtp.example.com ...
+After you create your account, close sign-ups:
+    $0 env --instance $NAME --zone $ZONE set SIGNUPS_ALLOWED=false
+EOF
+}
+
+# --- replacing an instance -------------------------------------------------------
+# Stops OLD, moves its data disk and address to a new instance built from the
+# current settings, and leaves OLD stopped for a rollback.
+replace_instance() { # replace_instance <old> <new> <old-is-v3: 0|1>
+	old=$1; new=$2
+	natip=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
+	acname=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].name)')
+	tier=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].networkTier)')
+	oldtags=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(tags.items.list())' | tr ';' ',')
+	[ -n "$LABELS" ] || LABELS=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(labels.list())' | tr ';' ',' | tr -d ' ')
+	TAGS=$TAG${oldtags:+,$oldtags}
+	ADDRESS=
+	if [ -n "$natip" ]; then
+		ADDRESS=$(gc compute addresses list --filter="address=$natip" --format='value(name)' | head -1)
+		if [ -z "$ADDRESS" ]; then
+			ADDRESS="$old-ip"
+			gc compute addresses create "$ADDRESS" --addresses "$natip" --region "$REGION" ${tier:+--network-tier "$tier"} >/dev/null
+			echo "reserved $natip as $ADDRESS so the vault keeps its address"
+		fi
+	fi
+	say "Stopping $old and moving its disk and address"
+	gc compute instances stop "$old" --zone "$ZONE" >/dev/null
+	gc compute instances detach-disk "$old" --disk "$DISK_NAME" --zone "$ZONE" >/dev/null
+	if [ -n "$ADDRESS" ] && [ -n "$acname" ]; then
+		gc compute instances delete-access-config "$old" --zone "$ZONE" --access-config-name "$acname" >/dev/null
+	fi
+	say "Creating $new"
+	if ! create_instance "$new" "${3:+bwgc-replaces=$old}"; then
+		echo "creating $new failed; putting $old back" >&2
+		gc compute instances attach-disk "$old" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null || true
+		[ -n "$ADDRESS" ] && gc compute instances add-access-config "$old" --zone "$ZONE" --address "$natip" >/dev/null || true
+		gc compute instances start "$old" --zone "$ZONE" >/dev/null || true
+		die "nothing changed on the data disk; $old is starting again"
+	fi
+	wait_ready "$new" || echo "WARNING: $new is not answering yet; check: $0 status --instance $new --zone $ZONE" >&2
+}
+
+# --- migrate -----------------------------------------------------------------
+V3_CONVERT='
+set -eu
+M=/mnt/disks/bwgc; D=$M/bitwarden_gcloud
+mountpoint -q $M && [ -f $D/docker-compose.yml ] && [ -f $D/.env ] || { echo "NOT_DATA_DISK"; exit 3; }
+[ -e $M/data ] && { echo "ALREADY_CONVERTED"; exit 4; }
+if docker ps --format "{{.Names}}" | grep -qx cloudflared || grep -q "^COMPOSE_FILE=.*tunnel" $D/.env; then
+	[ "$DROP_TUNNEL" = 1 ] || { echo "TUNNEL"; exit 5; }
+fi
+method=$(docker inspect backup --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^BACKUP=//p")
+case "$method" in email|rclone) [ "$DROP_BACKUP_METHOD" = 1 ] || { echo "BACKUP_METHOD $method"; exit 6; } ;; esac
+docker inspect bitwarden >/dev/null 2>&1 || { echo "NO_VAULT"; exit 7; }
+
+umask 077
+keys=" ADMIN_TOKEN SIGNUPS_ALLOWED INVITATIONS_ALLOWED SHOW_PASSWORD_HINT SMTP_HOST SMTP_FROM SMTP_FROM_NAME SMTP_PORT SMTP_SECURITY SMTP_USERNAME SMTP_PASSWORD PUSH_ENABLED PUSH_INSTALLATION_ID PUSH_INSTALLATION_KEY PUSH_RELAY_URI PUSH_IDENTITY_URI YUBICO_CLIENT_ID YUBICO_SECRET_KEY YUBICO_SERVER ORG_CREATION_USERS TZ LOG_LEVEL DOMAIN "
+docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" > $M/.v3-env
+: > $M/vaultwarden.env.tmp
+while IFS= read -r line; do
+	k=${line%%=*}; v=${line#*=}
+	case "$keys" in *" $k "*) ;; *) continue ;; esac
+	[ -n "$v" ] || continue
+	printf "%s\n" "$line" >> $M/vaultwarden.env.tmp
+done < $M/.v3-env
+alert=$(docker inspect backup --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^BACKUP_EMAIL_TO=//p")
+case "$alert" in *@*) case "$alert" in *"<"*) ;; *) printf "ALERT_EMAIL=%s\n" "$alert" >> $M/vaultwarden.env.tmp ;; esac ;; esac
+rm -f $M/.v3-env
+proxy_env=$(docker inspect proxy --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null || true)
+domain=$(printf "%s\n" "$proxy_env" | sed -n "s/^DOMAIN=//p")
+email=$(printf "%s\n" "$proxy_env" | sed -n "s/^EMAIL=//p")
+[ -n "$domain" ] || domain=$(sed -n "s#^DOMAIN=https://##p" $M/vaultwarden.env.tmp)
+printf "DOMAIN=%s\nEMAIL=%s\n" "$domain" "$email" > $M/bwgc.env.tmp
+
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p $M/backups
+docker exec bitwarden /vaultwarden backup >/dev/null
+snap=$(cd $D/bitwarden && ls -1 db_*.sqlite3 | tail -1)
+mv $D/bitwarden/$snap $M/backups/db.sqlite3
+set --
+for f in attachments sends config.json rsa_key.pem rsa_key.pub.pem rsa_key.der rsa_key.pub.der; do [ -e $D/bitwarden/$f ] && set -- "$@" $f; done
+tar -czf $M/backups/v3-before-v4-$ts.tar.gz -C $M/backups db.sqlite3 -C $D/bitwarden "$@"
+rm -f $M/backups/db.sqlite3
+echo "BACKUP $M/backups/v3-before-v4-$ts.tar.gz"
+
+systemctl stop bwgc-supervise.timer bwgc.service 2>/dev/null || true
+sh /var/lib/bwgc/compose.sh down --remove-orphans >/dev/null 2>&1 || true
+docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
+
+mv $D/bitwarden $M/data
+ln -s ../data $D/bitwarden
+mv $M/vaultwarden.env.tmp $M/vaultwarden.env
+mv $M/bwgc.env.tmp $M/bwgc.env
+mkdir -p $M/caddy/data $M/caddy/config $M/caddy/custom
+[ -d $D/caddy/data ] && cp -a $D/caddy/data/. $M/caddy/data/
+chown -R 1000:1000 $M/data $M/caddy $M/backups
+chmod 700 $M/data
+sync
+echo "DOMAIN $domain"
+echo "EMAIL $email"
+echo CONVERTED
+'
+
+cmd_migrate() {
+	need_zone
+	[ -n "$INSTANCE" ] || die "pass --instance (the v3 instance)"
+	new=${NAME:-$INSTANCE-v4}
+	valid_name name "$new"; valid_name tag "$TAG"
+	status=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(status)') || die "no instance $INSTANCE in $ZONE"
+	[ "$status" = RUNNING ] || die "$INSTANCE is $status; start it first"
+	if [ -z "$DISK_NAME" ]; then
+		DISK_NAME=$(vm_old "$INSTANCE" 'src=$(findmnt -n -o SOURCE /mnt/disks/bwgc) || exit 1; for l in /dev/disk/by-id/google-*; do [ "$(readlink -f "$l")" = "$(readlink -f "$src")" ] && basename "$l" | sed "s/^google-//" && break; done' | tr -d '\r')
+		[ -n "$DISK_NAME" ] || die "$INSTANCE has nothing mounted at $MOUNT. A v3 install that keeps the vault on its boot disk moves to a data disk first: utilities/migrate-to-data-disk.sh"
+	fi
+	[ -n "$IMAGE_FAMILY" ] || IMAGE_FAMILY=$(newest_cos_family)
+	resolve_images
+	cat <<EOF
+
+Migrating $INSTANCE (v3) to $new (v4) in $PROJECT ($ZONE), data disk $DISK_NAME.
+  - a backup is taken on the data disk and downloaded here first
+  - $INSTANCE is stopped, not deleted: '$0 rollback' brings it back
+  - countryblock, fail2ban, ddclient and watchtower do not exist in v4
+EOF
+	confirm "Continue?"
+	say "Service account, bucket, firewall"
+	ensure_sa; ensure_bucket; ensure_firewall
+
+	say "Converting the data on $INSTANCE"
+	out=$(printf 'DROP_TUNNEL=%s\nDROP_BACKUP_METHOD=%s\n%s' "$DROP_TUNNEL" "$DROP_BACKUP_METHOD" "$V3_CONVERT" \
+		| vm_old "$INSTANCE" 'sudo sh -s' 2>&1 | tr -d '\r')
+	case "$out" in
+	*CONVERTED*) ;;
+	*)
+		case "$out" in
+		*NOT_DATA_DISK*) die "$INSTANCE is not a data-disk install; run utilities/migrate-to-data-disk.sh first" ;;
+		*ALREADY_CONVERTED*) die "$MOUNT/data already exists on $INSTANCE: converted before? Use rollback or restore" ;;
+		*TUNNEL*) die "$INSTANCE uses the Cloudflare tunnel, which v4 does not carry; pass --drop-tunnel to serve through Caddy instead" ;;
+		*BACKUP_METHOD*) die "$INSTANCE sends backups by $(printf '%s' "$out" | sed -n 's/.*BACKUP_METHOD //p'); v4 backs up to a bucket. Pass --drop-backup-method to accept" ;;
+		*) printf '%s\n' "$out" >&2; die "the conversion failed; check $INSTANCE before retrying" ;;
+		esac ;;
+	esac
+	printf '%s\n' "$out" | grep -E '^(BACKUP|DOMAIN|EMAIL) '
+	DOMAIN=$(printf '%s\n' "$out" | sed -n 's/^DOMAIN //p')
+	EMAIL=$(printf '%s\n' "$out" | sed -n 's/^EMAIL //p')
+	[ -n "$DOMAIN" ] || die "could not read the domain from $INSTANCE"
+	bk=$(printf '%s\n' "$out" | sed -n 's/^BACKUP //p')
+	mkdir -p bwgc-backups
+	gc compute scp --zone "$ZONE" "$INSTANCE:$bk" bwgc-backups/ >/dev/null 2>&1 \
+		|| vm_old "$INSTANCE" "sudo cat $bk" > "bwgc-backups/$(basename "$bk")"
+	echo "downloaded bwgc-backups/$(basename "$bk")"
+
+	write_cloud_config
+	replace_instance "$INSTANCE" "$new" 1
+	rm -f "$CC" "$SETTINGS"
+	cat <<EOF
+
+$new runs v4 on $DISK_NAME. $INSTANCE is stopped and keeps its boot disk.
+Log in from a client now. To go back to v3:
+    $0 rollback --instance $new --to $INSTANCE --zone $ZONE
+When you are satisfied, delete the old instance:
+    gcloud compute instances delete $INSTANCE --zone $ZONE
+EOF
+}
+
+# --- rollback to the v3 instance -----------------------------------------------
+cmd_rollback() {
+	need_zone
+	[ -n "$INSTANCE" ] && [ -n "$TO_INSTANCE" ] || die "pass --instance NEW --to OLD"
+	load_settings "$INSTANCE"
+	natip=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
+	acname=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].name)')
+	confirm "Stop $INSTANCE and start $TO_INSTANCE on $DISK_NAME?"
+	say "Moving $DISK_NAME back to $TO_INSTANCE"
+	gc compute instances stop "$INSTANCE" --zone "$ZONE" >/dev/null
+	gc compute instances detach-disk "$INSTANCE" --disk "$DISK_NAME" --zone "$ZONE" >/dev/null
+	if [ -n "$natip" ]; then
+		gc compute instances delete-access-config "$INSTANCE" --zone "$ZONE" --access-config-name "$acname" >/dev/null
+		gc compute instances add-access-config "$TO_INSTANCE" --zone "$ZONE" --address "$natip" >/dev/null
+	fi
+	gc compute instances attach-disk "$TO_INSTANCE" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null
+	gc compute instances start "$TO_INSTANCE" --zone "$ZONE" >/dev/null
+	printf 'waiting for %s' "$TO_INSTANCE"
+	i=0
+	until vm_old "$TO_INSTANCE" 'systemctl is-active bwgc.service' 2>/dev/null | grep -q '^active'; do
+		i=$((i + 1)); [ $i -lt 60 ] || die "$TO_INSTANCE did not start its stack"
+		printf '.'; sleep "${BWGC_WAIT_SLEEP:-10}"
+	done
+	printf ' up\n'
+	# The v3 instance's cached Vaultwarden may be older than the database v4 ran.
+	vm_old "$TO_INSTANCE" 'sudo sh /var/lib/bwgc/compose.sh pull -q && sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1 \
+		|| echo "WARNING: could not pull the v3 images on $TO_INSTANCE" >&2
+	echo "$TO_INSTANCE serves the vault again on v3. $INSTANCE is stopped."
+}
+
+# --- restore -----------------------------------------------------------------
+RESTORE='
+set -eu
+M=/mnt/disks/bwgc; f=/tmp/bwgc-restore; ts=$(date -u +%Y%m%dT%H%M%SZ)
+. /var/lib/bwgc/lib.sh
+systemctl stop vaultwarden.service
+mv $M/data $M/data.before-restore-$ts
+mkdir -p $M/data
+case "$NAME" in
+*.age)
+	[ -s /dev/shm/bwgc-age-key ] || { echo "encrypted backup and no --age-identity" >&2; exit 1; }
+	chown 1000 /dev/shm/bwgc-age-key $f
+	docker run --rm --network none --user 1000:1000 --read-only --cap-drop ALL -v /dev/shm/bwgc-age-key:/key:ro \
+		-v $f:/in:ro --entrypoint age "$(digest_of bwgc)" -d -i /key /in > $f.tar.gz
+	rm -f /dev/shm/bwgc-age-key; mv $f.tar.gz $f ;;
+esac
+tar -xzf $f -C $M/data
+rm -f $f $M/data/db.sqlite3-wal $M/data/db.sqlite3-shm
+chown -R 1000:1000 $M/data; chmod 700 $M/data
+systemctl start vaultwarden.service
+wait_healthy vaultwarden 150 && echo RESTORED || { echo "vaultwarden is not healthy after the restore" >&2; exit 1; }
+echo "previous data kept in $M/data.before-restore-$ts"
+'
+cmd_restore() {
+	need_zone
+	[ -n "$INSTANCE" ] && [ -n "$FROM" ] || die "pass --instance and --from gs://BUCKET/OBJECT or a local file"
+	tmp=$(mktemp -d)
+	case "$FROM" in
+	gs://*) gc storage cp "$FROM" "$tmp/" >/dev/null || die "could not download $FROM"; file="$tmp/${FROM##*/}" ;;
+	*) [ -f "$FROM" ] || die "no file $FROM"; file=$FROM ;;
+	esac
+	confirm "Replace the vault on $INSTANCE with $(basename "$file")? Its current data is kept beside it."
+	vm "$INSTANCE" 'umask 077; cat > /tmp/bwgc-restore' < "$file"
+	if [ -n "$AGE_IDENTITY" ]; then
+		vm "$INSTANCE" 'umask 077; sudo sh -c "cat > /dev/shm/bwgc-age-key"' < "$AGE_IDENTITY"
+	fi
+	printf 'NAME=%s\n%s' "$(basename "$file")" "$RESTORE" | vm "$INSTANCE" 'sudo sh -s'
+	rm -rf "$tmp"
+}
+
+# --- upgrade-os ---------------------------------------------------------------
+cmd_upgrade_os() {
+	need_zone
+	[ -n "$INSTANCE" ] || die "pass --instance"
+	load_settings "$INSTANCE"
+	SA=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(serviceAccounts[0].email)')
+	[ -n "$IMAGE_FAMILY" ] || IMAGE_FAMILY=$(newest_cos_family)
+	BWGC_INITIAL=$(vm "$INSTANCE" "sudo cat $MOUNT/state/bwgc.digest" 2>/dev/null | tr -d '\r' || true)
+	[ -n "$BWGC_INITIAL" ] || resolve_images
+	new=${NAME:-$INSTANCE-$(printf '%s' "$IMAGE_FAMILY" | sed 's/^cos-\([0-9]*\)-lts$/\1/')}
+	[ "$new" != "$INSTANCE" ] || die "$INSTANCE already runs $IMAGE_FAMILY; pass --name for the replacement"
+	confirm "Replace $INSTANCE with $new on $IMAGE_FAMILY, with this script's host configuration?"
+	write_cloud_config
+	replace_instance "$INSTANCE" "$new" ""
+	rm -f "$CC" "$SETTINGS"
+	if [ "$DELETE_OLD" -eq 1 ]; then
+		gc compute instances delete "$INSTANCE" --zone "$ZONE" >/dev/null && echo "deleted $INSTANCE"
+	else
+		echo "$INSTANCE is stopped. Delete it when $new looks right: gcloud compute instances delete $INSTANCE --zone $ZONE"
+	fi
+}
+
+# --- status and env ---------------------------------------------------------------
+cmd_status() {
+	need_zone
+	[ -n "$INSTANCE" ] || die "pass --instance"
+	vm "$INSTANCE" 'sudo sh -c ". /var/lib/bwgc/lib.sh
+echo \"units:   \$(systemctl is-active vaultwarden bwgc bwgc-firewall | tr \"\\n\" \" \")\"
+echo \"images:  \$(digest_of vaultwarden)\"; echo \"         \$(digest_of bwgc)\"
+for s in last-update-ok last-backup-ok last-upload-ok; do
+  [ -s \$STATE/\$s ] && echo \"\$s: \$(date -u -d @\$(cat \$STATE/\$s) +%Y-%m-%dT%H:%MZ)\" || echo \"\$s: never\"
+done
+[ -s \$STATE/last-check ] && cat \$STATE/last-check
+echo \"cos:     \$(sed -n s/^BUILD_ID=//p /etc/os-release)\""'
+}
+
+ENV_EDIT='
+set -eu
+. /var/lib/bwgc/lib.sh
+f=$MOUNT/$TARGET.env
+umask 077
+touch "$f"
+case "$OP" in
+show) sed "s/^\([A-Z_]*\(TOKEN\|PASSWORD\|KEY\|SECRET\)[A-Z_]*\)=.*/\1=(set)/" "$f"; exit 0 ;;
+set|unset)
+	cp "$f" "$f.new"
+	printf "%s" "$ARGS" | base64 -d > "$f.args"
+	while IFS= read -r kv; do
+		[ -n "$kv" ] || continue
+		k=${kv%%=*}
+		case "$k" in ""|*[!A-Z0-9_]*) echo "not a variable name: $k" >&2; exit 2 ;; esac
+		grep -v "^$k=" "$f.new" > "$f.tmp" || true; mv "$f.tmp" "$f.new"
+		[ "$OP" = set ] && printf "%s\n" "$kv" >> "$f.new"
+	done < "$f.args"
+	rm -f "$f.args"
+	mv "$f.new" "$f"
+	systemctl restart "$TARGET.service"
+	echo "updated $f and restarted $TARGET" ;;
+esac
+'
+cmd_env() {
+	need_zone
+	[ -n "$INSTANCE" ] || die "pass --instance"
+	op=${1:-show}; [ $# -gt 0 ] && shift
+	case "$op" in show|set|unset) ;; *) die "env takes show, set or unset" ;; esac
+	# Values travel base64-encoded, so no quoting reaches the remote shell.
+	b64=$(for a in "$@"; do printf '%s\n' "$a"; done | base64 | tr -d '\n')
+	printf 'TARGET=%s\nOP=%s\nARGS=%s\n%s' "$ENV_TARGET" "$op" "$b64" "$ENV_EDIT" | vm "$INSTANCE" 'sudo sh -s'
+}
+
+cmd_print() {
+	[ -n "$DOMAIN" ] || DOMAIN=vault.example.com
+	[ -n "$EMAIL" ] || EMAIL=you@example.com
+	[ -n "$DISK_NAME" ] || DISK_NAME="${NAME:-bwgc}-data"
+	[ -n "$BWGC_INITIAL" ] || BWGC_INITIAL="${BWGC_IMAGE%:*}@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	emit_v4_cloud_config
+}
+
+case "$CMD" in
+install) cmd_install ;;
+migrate) cmd_migrate ;;
+rollback) cmd_rollback ;;
+restore) cmd_restore ;;
+upgrade-os) cmd_upgrade_os ;;
+status) cmd_status ;;
+env) cmd_env "$@" ;;
+print-cloud-config) cmd_print ;;
+*) usage 2 ;;
+esac

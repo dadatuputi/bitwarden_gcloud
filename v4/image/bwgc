@@ -1,0 +1,169 @@
+#!/bin/sh
+# Jobs the host runs from this image, so their logic updates with it:
+#   bwgc backup               archive a snapshot of /data into /out
+#   bwgc check                weekly health report, mailed when something is wrong
+#   bwgc verify-bwgc REF      cosign signature of a bwgc image by digest
+#   bwgc verify-vaultwarden REF   GitHub build attestation of a Vaultwarden image
+set -eu
+
+# The host cloud-config this image expects at least. The check asks for the
+# install script to be rerun when the host is older.
+MIN_HOST_VERSION=1
+
+# COS LTS milestones and their end of support, newest first.
+COS_EOL="133:2028-11-30 129:2028-07-31 125:2028-02-29 121:2027-03-31"
+
+VW_IDENTITY='^https://github\.com/dani-garcia/vaultwarden/\.github/workflows/release\.yml@refs/tags/'
+ISSUER=https://token.actions.githubusercontent.com
+
+log() { printf 'bwgc: %s\n' "$*" >&2; }
+die() { log "$*"; exit 1; }
+
+backup() {
+	snap=${SNAPSHOT:?SNAPSHOT names the database snapshot in /data}
+	case "$snap" in */*|.*) die "bad snapshot name: $snap" ;; esac
+	[ -f "/data/$snap" ] || die "no snapshot /data/$snap"
+	[ -d /out ] && [ -w /out ] || die "/out is not writable"
+
+	stage=$(mktemp -d /out/.stage.XXXXXX)
+	trap 'rm -rf "$stage"' EXIT
+	cp "/data/$snap" "$stage/db.sqlite3"
+	set --
+	for f in /data/attachments /data/sends /data/config.json /data/rsa_key*; do
+		[ -e "$f" ] && set -- "$@" "${f#/data/}"
+	done
+
+	name="bwgc-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+	if [ $# -gt 0 ]; then
+		tar -czf "$stage/$name.tmp" -C "$stage" db.sqlite3 -C /data "$@"
+	else
+		tar -czf "$stage/$name.tmp" -C "$stage" db.sqlite3
+	fi
+	if [ -n "${BACKUP_AGE_RECIPIENT:-}" ]; then
+		age -r "$BACKUP_AGE_RECIPIENT" -o "$stage/$name.age.tmp" "$stage/$name.tmp"
+		rm "$stage/$name.tmp"
+		name="$name.age"
+	fi
+	mv "$stage/$name.tmp" "/out/$name"
+	printf '%s\n' "$name"
+}
+
+age_days() { # age_days <epoch> -> whole days since
+	now=$(date -u +%s)
+	echo $(( (now - $1) / 86400 ))
+}
+
+check() {
+	problems=
+	add() { problems="${problems}- $*
+"; }
+
+	if [ "${HOST_VERSION:-0}" -lt "$MIN_HOST_VERSION" ]; then
+		add "the host configuration is version ${HOST_VERSION:-unknown}, this image expects $MIN_HOST_VERSION or later: rerun 'bwgc.sh upgrade-os'"
+	fi
+
+	m=${COS_MILESTONE:-}
+	if [ -z "$m" ]; then
+		add "could not read the COS milestone"
+	else
+		eol=
+		for e in $COS_EOL; do [ "${e%%:*}" = "$m" ] && eol=${e#*:}; done
+		if [ -z "$eol" ]; then
+			newest=${COS_EOL%%:*}
+			[ "$m" -gt "$newest" ] 2>/dev/null || add "COS milestone $m is out of support: run 'bwgc.sh upgrade-os'"
+		else
+			left=$(( ($(date -u -d "$eol" +%s) - $(date -u +%s)) / 86400 ))
+			[ "$left" -gt 60 ] || add "COS milestone $m reaches end of support on $eol: run 'bwgc.sh upgrade-os'"
+		fi
+	fi
+
+	[ "${UPDATE_STRATEGY:-}" = update_enabled ] || add "COS automatic updates are off (cos-update-strategy is '${UPDATE_STRATEGY:-unset}')"
+
+	if [ -n "${LAST_UPDATE_OK:-}" ]; then
+		d=$(age_days "$LAST_UPDATE_OK")
+		[ "$d" -le 3 ] || add "no successful image update check for $d days"
+	else
+		add "no successful image update check yet"
+	fi
+
+	if [ -n "${LAST_BACKUP_OK:-}" ]; then
+		d=$(age_days "$LAST_BACKUP_OK")
+		[ "$d" -le "${BACKUP_MAX_AGE_DAYS:-2}" ] || add "the newest backup is $d days old"
+	else
+		add "no backup has completed yet"
+	fi
+	if [ -n "${BACKUP_BUCKET:-}" ]; then
+		if [ -n "${LAST_UPLOAD_OK:-}" ]; then
+			d=$(age_days "$LAST_UPLOAD_OK")
+			[ "$d" -le "${BACKUP_MAX_AGE_DAYS:-2}" ] || add "the newest upload to gs://$BACKUP_BUCKET is $d days old"
+		else
+			add "no backup has been uploaded to gs://$BACKUP_BUCKET yet"
+		fi
+	fi
+
+	if [ -n "${BACKUP_BYTES:-}" ] && [ -n "${BACKUP_BUCKET:-}" ]; then
+		total=$(( BACKUP_BYTES * ${BACKUP_RETENTION_DAYS:-90} ))
+		[ "$total" -lt 4000000000 ] || add "backups of this size kept for ${BACKUP_RETENTION_DAYS:-90} days need about $((total / 1000000000)) GB, over the 5 GB free tier"
+	fi
+
+	if [ -z "$problems" ]; then
+		echo "bwgc check: all good"
+		return 0
+	fi
+	printf 'bwgc check found problems:\n%s' "$problems"
+	if [ -n "${SMTP_HOST:-}" ] && [ -n "${ALERT_EMAIL:-}" ]; then
+		mail_alert "$problems" || log "could not send the alert e-mail"
+	fi
+	return 1
+}
+
+mail_alert() {
+	case "${SMTP_SECURITY:-starttls}" in
+	force_tls) url="smtps://$SMTP_HOST:${SMTP_PORT:-465}"; tls= ;;
+	off) url="smtp://$SMTP_HOST:${SMTP_PORT:-25}"; tls= ;;
+	*) url="smtp://$SMTP_HOST:${SMTP_PORT:-587}"; tls=--ssl-reqd ;;
+	esac
+	from=${SMTP_FROM:-$ALERT_EMAIL}
+	msg=$(mktemp)
+	{
+		printf 'From: %s\nTo: %s\nSubject: bitwarden_gcloud needs attention (%s)\n\n' "$from" "$ALERT_EMAIL" "${DOMAIN:-vault}"
+		printf '%s' "$1"
+	} > "$msg"
+	set -- --silent --show-error --max-time 60 $tls --mail-from "$from" --mail-rcpt "$ALERT_EMAIL" --upload-file "$msg"
+	if [ -n "${SMTP_USERNAME:-}" ]; then
+		cfg=$(mktemp)
+		printf 'user = "%s"\n' "$(printf '%s:%s' "$SMTP_USERNAME" "${SMTP_PASSWORD:-}" | sed 's/[\\"]/\\&/g')" > "$cfg"
+		set -- "$@" --config "$cfg"
+	fi
+	curl "$@" "$url"
+	rm -f "$msg" ${cfg:+"$cfg"}
+}
+
+by_digest() {
+	case "$1" in *@sha256:????????????????????????????????????????????????????????????????) ;; *) die "not an image by digest: $1" ;; esac
+}
+
+verify_bwgc() {
+	by_digest "$1"
+	cosign verify \
+		--certificate-identity-regexp "${BWGC_SIGNER:?BWGC_SIGNER is the trusted workflow identity}" \
+		--certificate-oidc-issuer "$ISSUER" "$1" >/dev/null
+}
+
+verify_vaultwarden() {
+	by_digest "$1"
+	cosign verify-attestation --type https://slsa.dev/provenance/v1 \
+		--certificate-identity-regexp "$VW_IDENTITY" \
+		--certificate-oidc-issuer "$ISSUER" "$1" >/dev/null
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+backup) backup ;;
+check) check ;;
+verify-bwgc) verify_bwgc "${1:?image}" ;;
+verify-vaultwarden) verify_vaultwarden "${1:?image}" ;;
+version) cat /etc/bwgc-version ;;
+*) echo "usage: bwgc backup|check|verify-bwgc REF|verify-vaultwarden REF|version" >&2; exit 2 ;;
+esac

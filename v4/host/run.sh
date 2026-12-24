@@ -1,0 +1,78 @@
+#!/bin/sh
+# run.sh pre|start vaultwarden|bwgc  -- ExecStartPre and ExecStart of the two units.
+set -eu
+. /var/lib/bwgc/lib.sh
+
+action=$1; unit=$2
+
+env_file() { # env_file <file> <lines...>: written once, never overwritten
+	f=$1; shift
+	[ -e "$f" ] && return 0
+	umask 077
+	printf '%s\n' "$@" > "$f.tmp" && mv "$f.tmp" "$f"
+	log "created $f"
+}
+
+pre() {
+	require_mount
+	mkdir -p "$STATE" "$BACKUPS"
+	chmod 700 "$STATE"
+	docker network inspect bwgc >/dev/null 2>&1 || docker network create bwgc >/dev/null
+
+	if [ -z "$(digest_of bwgc)" ]; then
+		set_digest bwgc "$BWGC_INITIAL"
+		log "bwgc image pinned to $BWGC_INITIAL from the install"
+	fi
+
+	case "$unit" in
+	vaultwarden)
+		if [ ! -d "$DATA" ]; then
+			mkdir -p "$DATA" && chown 1000:1000 "$DATA" && chmod 700 "$DATA"
+		fi
+		owner=$(stat -c %u "$DATA")
+		if [ "$owner" != 1000 ] || [ -n "$(find "$DATA" -xdev ! -uid 1000 -print -quit 2>/dev/null)" ]; then
+			die "$DATA has files not owned by uid 1000 (a restore as root?). Fix with: sudo chown -R 1000:1000 $DATA"
+		fi
+		env_file "$MOUNT/vaultwarden.env" \
+			"DOMAIN=https://$DOMAIN" \
+			"SIGNUPS_ALLOWED=true" \
+			"SHOW_PASSWORD_HINT=false" \
+			"LOG_LEVEL=warn"
+		if [ -z "$(digest_of vaultwarden)" ]; then
+			sh /var/lib/bwgc/update.sh --bootstrap
+		fi
+		;;
+	bwgc)
+		mkdir -p "$CADDY/data" "$CADDY/config" "$CADDY/custom"
+		chown -R 1000:1000 "$CADDY"
+		env_file "$MOUNT/bwgc.env" "DOMAIN=$DOMAIN" "EMAIL=$EMAIL" ${ACME_CA:+"ACME_CA=$ACME_CA"}
+		;;
+	esac
+	docker rm -f "$unit" >/dev/null 2>&1 || true
+}
+
+start() {
+	image=$(digest_of "$unit")
+	[ -n "$image" ] || die "no image recorded for $unit"
+	set -- --rm --name "$unit" --network bwgc \
+		--user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
+		--log-opt max-size=10m --log-opt max-file=3 \
+		--env-file "$MOUNT/$unit.env"
+	case "$unit" in
+	vaultwarden)
+		exec docker run "$@" --memory 320m --pids-limit 200 \
+			-e ROCKET_PORT=8080 -e IP_HEADER=X-Real-IP \
+			-v "$DATA:/data" "$image" ;;
+	bwgc)
+		exec docker run "$@" --memory 128m --pids-limit 100 \
+			-p 80:8080 -p 443:8443 \
+			-v "$CADDY/data:/data" -v "$CADDY/config:/config" \
+			-v "$CADDY/custom:/etc/caddy/custom:ro" "$image" ;;
+	esac
+}
+
+case "$action" in
+pre) pre ;;
+start) start ;;
+*) die "usage: run.sh pre|start vaultwarden|bwgc" ;;
+esac
