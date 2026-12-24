@@ -7,6 +7,8 @@
 set -eu
 GCLOUD=${GCLOUD:-gcloud}
 CLOUDSDK_CONFIG=$(mktemp -d); export CLOUDSDK_CONFIG CLOUDSDK_CORE_DISABLE_PROMPTS=1
+COND=$CLOUDSDK_CONFIG/condition.yaml
+printf 'title: t\nexpression: >-\n  true\n' > "$COND"
 trap 'rm -rf "$CLOUDSDK_CONFIG"' EXIT
 unset CLOUDSDK_AUTH_ACCESS_TOKEN CLOUDSDK_CORE_PROJECT CLOUDSDK_CORE_ACCOUNT 2>/dev/null || true
 
@@ -14,6 +16,13 @@ unset CLOUDSDK_AUTH_ACCESS_TOKEN CLOUDSDK_CORE_PROJECT CLOUDSDK_CORE_ACCOUNT 2>/
 parse() { # MODE=strict|loose parse < calls: prints each call gcloud refuses
 	while IFS= read -r c; do
 		eval "set -- $c"
+		# a temporary file the call read is gone by now: hand it a stand-in
+		n=$#; i=0; prev=
+		for a; do
+			i=$((i + 1)); [ "$prev" = --condition-from-file ] && a=$COND; set -- "$@" "$a"; prev=$a
+			[ "$i" -lt "$n" ] || break
+		done
+		shift "$n"
 		s=0; out=$("$GCLOUD" --project bwgc-parse-check "$@" 2>&1 >/dev/null) || s=$?
 		[ "$s" = 2 ] || continue
 		# loose: variables became VALUE and may have held flags, so only a

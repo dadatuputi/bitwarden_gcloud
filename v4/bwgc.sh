@@ -365,13 +365,14 @@ cb_job_ensure() { # cb_job_ensure <codes> <vault service account> <instance>
 	ensure_role bwgcCountryBlock "bitwarden_gcloud country block" "$CB_WRITE"
 	ensure_role bwgcFirewallReader "bitwarden_gcloud firewall reader" "$CB_READ"
 	# Only rules named $TAG-block-*: the allow rules and anything else stay out of reach.
-	only="resource.type != 'compute.googleapis.com/Firewall' || resource.name.startsWith('projects/$PROJECT/global/firewalls/$TAG-block-')"
+	cond=$(mktemp)
+	printf "title: %s-block rules only\nexpression: >-\n  resource.type != 'compute.googleapis.com/Firewall' || resource.name.startsWith('projects/%s/global/firewalls/%s-block-')\n" \
+		"$TAG" "$PROJECT" "$TAG" > "$cond"
 	grant "let $CB_SA change the block rules" projects add-iam-policy-binding "$PROJECT" \
-		--member "serviceAccount:$CB_SA" --role "projects/$PROJECT/roles/bwgcCountryBlock" \
-		--condition "title=$TAG-block rules only,expression=$only"
+		--member "serviceAccount:$CB_SA" --role "projects/$PROJECT/roles/bwgcCountryBlock" --condition-from-file "$cond"
 	grant "let $2 read the block rules" projects add-iam-policy-binding "$PROJECT" \
-		--member "serviceAccount:$2" --role "projects/$PROJECT/roles/bwgcFirewallReader" \
-		--condition "title=$TAG-block rules only,expression=$only"
+		--member "serviceAccount:$2" --role "projects/$PROJECT/roles/bwgcFirewallReader" --condition-from-file "$cond"
+	rm -f "$cond"
 	case "$CB_IMAGE" in
 	*@sha256:*) digest=$CB_IMAGE ;;
 	*) digest=$(resolve_digest "$CB_IMAGE") || die "could not look up $CB_IMAGE"; digest=${digest#registry-1.docker.io/} ;;
@@ -388,7 +389,7 @@ cb_job_ensure() { # cb_job_ensure <codes> <vault service account> <instance>
 		--uri "https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$CB_JOB:run" --http-method POST \
 		--oauth-service-account-email "$CB_SA" >/dev/null
 	gc compute instances add-metadata "$3" --zone "$ZONE" \
-		--metadata "bwgc-country-rules=$(for c in $1; do printf '%s ' "$TAG-block-$c-1"; done)" >/dev/null
+		--metadata "bwgc-country-rules=$(for c in $1; do printf '%s\n' "$TAG-block-$c-1"; done | paste -sd' ' -)" >/dev/null
 	echo "the Cloud Run job $CB_JOB refreshes the lists every week ($CB_SCHEDULE UTC), as $CB_SA, with $digest"
 }
 cb_job_remove() { # cb_job_remove <vault service account> <instance>
@@ -919,8 +920,10 @@ cmd_upgrade_os() {
 	new=${NAME:-$INSTANCE-$(printf '%s' "$IMAGE_FAMILY" | sed 's/^cos-\([0-9]*\)-lts$/\1/')}
 	[ "$new" != "$INSTANCE" ] || die "$INSTANCE already runs $IMAGE_FAMILY; pass --name for the replacement"
 	confirm "Replace $INSTANCE with $new on $IMAGE_FAMILY, with this script's host configuration?"
+	# The names of the country block's rules, for the new instance's weekly check.
+	rules=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(metadata.items.bwgc-country-rules)' | sed 's/ *$//')
 	write_cloud_config
-	replace_instance "$INSTANCE" "$new" 0
+	replace_instance "$INSTANCE" "$new" 0 ${rules:+"bwgc-country-rules=$rules"}
 	rm -f "$CC" "$SETTINGS"
 	if [ "$DELETE_OLD" -eq 1 ]; then
 		gc compute instances delete "$INSTANCE" --zone "$ZONE" >/dev/null

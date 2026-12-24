@@ -97,7 +97,10 @@ limited by an IAM condition). Every role is on `bwgc-e2e` only.
 CI cannot create or change roles: the two custom roles are made above, and
 `bwgc.sh` leaves a role alone when it already holds the right permissions. So
 the roles CI may grant give nothing beyond what it already holds
-(`compute.securityAdmin` covers both), whoever it grants them to.
+(`compute.securityAdmin` covers both), whoever it grants them to. The condition limits the roles, not
+who receives them: CI could grant `bwgcCountryBlock` to any account, one outside the project
+included, and that grant would outlast the run. In this test project, which holds no real
+data, that adds nothing CI could not already do through its instance and ssh roles.
 
 CI cannot create, delete or change service accounts, or act as any account but
 `v4-gce-inst` and `v4-gce-cb`: IAM conditions can't limit service-account roles
