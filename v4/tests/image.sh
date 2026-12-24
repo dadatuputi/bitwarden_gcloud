@@ -12,7 +12,7 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 cleanup() {
 	docker rm -f "$P-vw" "$P-proxy" >/dev/null 2>&1 || true
 	docker network rm "$P" >/dev/null 2>&1 || true
-	docker run --rm -v "$T:/t" --entrypoint sh "$IMG" -c 'rm -rf /t/* /t/.[!.]*' >/dev/null 2>&1 || true
+	docker run --rm --user 0 -v "$T:/t" --entrypoint sh "$IMG" -c 'rm -rf /t/* /t/.[!.]*' >/dev/null 2>&1 || true
 	rm -rf "$T" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -20,7 +20,7 @@ hard="--user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileg
 c() { curl -s --noproxy "*" --max-time 10 "$@"; }
 
 mkdir -p "$T/data" "$T/caddy/data" "$T/caddy/config" "$T/caddy/custom" "$T/out"
-docker run --rm -v "$T:/t" --user 0 --entrypoint chown "$IMG" -R 1000:1000 /t >/dev/null
+docker run --rm -v "$T:/t" --user 0 --entrypoint chown "$IMG" -R 1000:1000 /t/data /t/caddy /t/out >/dev/null
 docker network create "$P" >/dev/null
 
 check "image runs as uid 1000" '[ "$(docker run --rm --entrypoint id "$IMG" -u)" = 1000 ]'
@@ -43,12 +43,12 @@ done
 check "https /alive answers 200 through caddy (got $code)" '[ "$code" = 200 ]'
 c -k -D "$T/h" -o /dev/null --resolve vault.test:18443:127.0.0.1 https://vault.test:18443/ || true
 check "HSTS header" 'grep -qi "^strict-transport-security: max-age=" "$T/h"'
-check "no Server header" '! grep -qi "^server:" "$T/h"'
-check "no Via header" '! grep -qi "^via:" "$T/h"'
+check "no Server header" '[ -s "$T/h" ] && ! grep -qi "^server:" "$T/h"'
+check "no Via header" '[ -s "$T/h" ] && ! grep -qi "^via:" "$T/h"'
 check "http on the domain redirects to https" '[ "$(c -o /dev/null -w "%{http_code}" --resolve vault.test:18080:127.0.0.1 http://vault.test:18080/)" = 308 ]'
 check "http by bare address is dropped" '[ "$(c -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/ || true)" = 000 ]'
 check "https by bare address is refused" '[ "$(c -k -o /dev/null -w "%{http_code}" https://127.0.0.1:18443/ || true)" = 000 ]'
-check "HTTP/3 is off" '! grep -qi "^alt-svc:.*h3" "$T/h"'
+check "HTTP/3 is off" '[ -s "$T/h" ] && ! grep -qi "^alt-svc:.*h3" "$T/h"'
 check "caddy runs as uid 1000" '[ "$(docker exec "$P-proxy" ps -o user,comm | awk '"'"'$2 == "caddy" {print $1}'"'"')" = 1000 ]'
 
 docker exec "$P-vw" /vaultwarden backup >/dev/null 2>&1
@@ -61,10 +61,10 @@ check "archive holds the database and the keys" 'tar -tzf "$T/out/$name" | grep 
 
 key=$(docker run --rm --entrypoint age-keygen "$IMG" 2>/dev/null)
 recipient=$(printf '%s\n' "$key" | sed -n 's/^# public key: //p')
-printf '%s\n' "$key" > "$T/key"
+printf '%s\n' "$key" > "$T/key"; chmod 644 "$T/key"
 name=$(docker run --rm $hard --network none -v "$T/data:/data:ro" -v "$T/out:/out" -e SNAPSHOT="$snap" -e BACKUP_AGE_RECIPIENT="$recipient" "$IMG" bwgc backup)
 check "encrypted backup is named .age" 'case "$name" in *.tar.gz.age) true ;; *) false ;; esac'
-check "encrypted backup decrypts to the archive" 'docker run --rm -i --network none -v "$T:/t:ro" --entrypoint age "$IMG" -d -i /t/key "/t/out/$name" | tar -tz | grep -qx db.sqlite3'
+check "encrypted backup decrypts to the archive" 'docker run --rm --network none -v "$T/out:/out:ro" -v "$T/key:/key:ro" --entrypoint age "$IMG" -d -i /key "/out/$name" | tar -tz | grep -qx db.sqlite3'
 
 out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled \
 	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
