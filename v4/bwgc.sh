@@ -687,9 +687,13 @@ EOF
 	rm -f "$CC" "$SETTINGS"
 	ensure_uptime "$new" || echo "WARNING: the outage alert could not be set up" >&2
 	if [ -n "$carried" ]; then
-		# A separate run, so set -e holds inside it.
-		sh "$0" countries --instance "$new" --zone "$ZONE" ${PROJECT:+--project "$PROJECT"} ${ACCOUNT:+--account "$ACCOUNT"} \
-			"$carried" || echo "WARNING: the country block did not carry over; retry with: $0 countries --instance $new --zone $ZONE $(printf '%s' "$carried" | tr ' ' ,)" >&2
+		cat <<EOF
+
+v3 blocked HTTPS from $carried. v4 leaves that off: in v4 it is a Google firewall rule
+(Cloud NGFW Standard, about \$0.018 per GB it checks, a few cents a month), not a free container.
+To turn it on:
+    $0 countries --instance $new --zone $ZONE $(printf '%s' "$carried" | tr ' ' ,)
+EOF
 	fi
 	cat <<EOF
 
@@ -730,6 +734,13 @@ cmd_rollback() {
 	# The v3 instance's cached Vaultwarden may be older than the database v4 ran.
 	vm_old "$TO_INSTANCE" 'sudo sh /var/lib/bwgc/compose.sh pull -q && sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1 \
 		|| echo "WARNING: could not pull the v3 images on $TO_INSTANCE" >&2
+	sa=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(serviceAccounts[0].email)')
+	if [ -n "$sa" ] && [ "$(gc compute network-firewall-policies rules describe 900 --firewall-policy "$TAG-countries" \
+		--global-firewall-policy --format='value(targetServiceAccounts[0])' 2>/dev/null || true)" = "$sa" ]; then
+		# A separate run, so set -e holds inside it.
+		sh "$0" countries --instance "$INSTANCE" --zone "$ZONE" ${PROJECT:+--project "$PROJECT"} ${ACCOUNT:+--account "$ACCOUNT"} off \
+			|| echo "WARNING: the v4 country block is still on; remove it with: $0 countries --instance $INSTANCE --zone $ZONE off" >&2
+	fi
 	echo "$TO_INSTANCE serves the vault again on v3. $INSTANCE is stopped."
 }
 

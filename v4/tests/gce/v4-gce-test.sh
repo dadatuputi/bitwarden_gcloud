@@ -119,13 +119,17 @@ cleanup() {
 	done
 	pol=$P-countries
 	if g compute network-firewall-policies describe "$pol" --global >/dev/null 2>&1; then
+		[ -n "${ORDER0:-}" ] || ORDER0=$(g compute network-firewall-policies describe "$pol" --global --format='value(description)' | sed -n 's/.*order before: \([A-Z_]*\).*/\1/p')
 		for a in $(g compute network-firewall-policies describe "$pol" --global --format='value(associations[].name)' 2>/dev/null | tr ';' ' '); do
 			del "policy association" "$a" compute network-firewall-policies associations delete --name "$a" --firewall-policy "$pol" --global-firewall-policy
 		done
 		del "firewall policy" "$pol" compute network-firewall-policies delete "$pol" --global
 	fi
+	# The network is not this run's, so only its order goes back, to what the run found.
 	if [ -n "${ORDER0:-}" ] && [ "$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)' 2>/dev/null)" != "$ORDER0" ]; then
-		del "policy order change on" default compute networks update default --network-firewall-policy-enforcement-order "$ORDER0"
+		echo "putting network default's firewall order back to $ORDER0"
+		g compute networks update default --network-firewall-policy-enforcement-order "$ORDER0" >/dev/null 2>&1 \
+			|| ORDERLEFT="the firewall order of network default (was $ORDER0)"
 	fi
 	for u in $(g monitoring policies list --filter="displayName~$P" --format='value(name)' 2>/dev/null); do
 		del "alert policy" "$u" monitoring policies delete "$u"
@@ -151,6 +155,7 @@ cleanup() {
 		g monitoring policies list --filter="displayName~$P" --format='value(name)' 2>/dev/null
 		g monitoring uptime list-configs --filter="displayName~$P" --format='value(name)' 2>/dev/null
 		echo "${DNSLEFT:-}"
+		echo "${ORDERLEFT:-}"
 	)
 	left=$(printf '%s\n' "$left" | grep . || true)
 	if [ -n "$left" ]; then echo "LEFT BEHIND: $left" >&2; FAILED=$((FAILED + 1)); else echo "nothing left behind"; fi
@@ -512,7 +517,10 @@ migrate() {
 	expect "$(on4 "$M4" 'sudo grep ^DOMAIN= /mnt/disks/bwgc/bwgc.env')" "DOMAIN=$DOMAIN" "migrated: the domain carried over"
 
 	say "Rollback to v3"
+	try "a country block on the migrated vault (AQ)" B countries --instance "$M4" AQ || true
 	must "bwgc.sh rollback" B rollback --instance "$M4" --to "$V3"
+	if g compute network-firewall-policies describe "$P-countries" --global >/dev/null 2>&1; then fail "rollback removes the v4 country block"; else pass "rollback removes the v4 country block"; fi
+	expect "$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)')" "$ORDER0" "  and puts the network's rule order back"
 	expect "$(g compute instances describe "$M4" --zone "$ZONE" --format='value(status)')" TERMINATED "v4 is stopped"
 	expect "$(ip_of "$V3")" "$IP3" "v3 has its address back"
 	must "v3 vault up again" wait_for "the v3 vault" 420 v3alive

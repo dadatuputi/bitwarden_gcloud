@@ -253,11 +253,16 @@ check "then another instance may use it" 'run countries --instance v4b $COMMON c
 world fwmig
 echo "CN AU" > "$G/v3-countries"
 # shellcheck disable=SC2086
-check "migrate carries v3's country list into the firewall" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && [ "$(sed -n 2p "$G/pol/bwgc-countries.rule-900")" = "codes CN,AU" ]'
-world fwmigbad
-echo "CN AU" > "$G/v3-countries"; : > "$G/fw-broken"
+check "migrate leaves v3's paid-in-v4 country block off" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && [ ! -e "$G/pol/bwgc-countries" ] && [ ! -e "$G/order-default" ]'
+check "  and prints the countries, the cost and the command" 'grep -q "v3 blocked HTTPS from CN AU" "$T/out" && grep -q "0.018 per GB" "$T/out" && grep -q "countries --instance v4 --zone us-east1-b CN,AU" "$T/out"'
 # shellcheck disable=SC2086
-check "  and when that fails the migration still finishes, with a warning" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && grep -q "countries --instance v4 --zone us-east1-b CN,AU" "$T/out"'
+check "rollback to v3 removes a country block v4 turned on" 'run countries --instance v4 $COMMON cn && run rollback --instance v4 --to v3 $COMMON && serves v3 && [ ! -e "$G/pol/bwgc-countries" ] && [ ! -e "$G/pol/bwgc-countries.rule-900" ]'
+check "  and puts the network's rule order back" '[ "$(cat "$G/order-default")" = AFTER_CLASSIC_FIREWALL ]'
+world fwown
+inst v4 RUNNING d4 203.0.113.9 "bwgc" && echo "TAG='bwgc'" > "$G/i/v4/settings"
+echo BEFORE_CLASSIC_FIREWALL > "$G/order-default"
+# shellcheck disable=SC2086
+check "a network that already checked policies first keeps that order after off" 'run countries --instance v4 $COMMON cn && run countries --instance v4 $COMMON off && [ "$(cat "$G/order-default")" = BEFORE_CLASSIC_FIREWALL ] && ! grep -q "networks update" "$G/calls"'
 
 check "gcloud accepts every call made here" '"$V4"/tests/gcloud-parse.sh check "$T/calls" > "$T/out" 2>&1'
 check "  and every call written in v4" '"$V4"/tests/gcloud-parse.sh audit "$V4"/bwgc.sh "$V4"/host/*.sh "$V4"/tests/gce/*.sh "$V4"/tests/gce/*.md "$V4"/docs/*.md "$V4"/README.md "$V4"/../.github/workflows/v4.yml > "$T/out" 2>&1'

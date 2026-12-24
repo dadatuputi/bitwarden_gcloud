@@ -30,7 +30,9 @@ It:
 
 1. takes a backup on the v3 instance and downloads it to `./bwgc-backups/`
 2. carries over your domain, email, SMTP, admin token, push and other Vaultwarden settings,
-   and the backup alert address, and puts the country list in Google's firewall
+   and the backup alert address. v3's `COUNTRIES` block is not turned on: in v4 it is a Google
+   firewall rule that costs a few cents a month, so `migrate` prints the countries and the
+   `bwgc.sh countries` command that blocks them
 3. stops v3, reserves its address if it was ephemeral, moves the data disk and the address to a
    new instance, `bitwarden-v4` (or `--name`), and waits until the vault answers
 4. on any failure, gives the disk and address back to v3 and starts it
@@ -45,7 +47,8 @@ v4/bwgc.sh rollback --instance bitwarden-v4 --to bitwarden --zone ZONE
 ```
 
 This moves the disk and address back and starts v3, which then pulls its newest images. Data
-written while v4 ran stays.
+written while v4 ran stays. A v4 country block is removed and the network's firewall order put
+back; v3's own country block works as before.
 
 ## Clean up
 

@@ -68,7 +68,8 @@ so the vault sends nothing back: no certificate, and no outbound traffic billed 
 free tier (which excludes China and Australia). Google keeps the country address lists. Port
 80 stays open so Let's Encrypt can always validate; it only redirects to HTTPS. The rule uses
 Cloud NGFW geolocation, billed at about $0.018 per GB of traffic it checks, which for one
-household vault is a few cents a month. `migrate` carries a v3 install's `COUNTRIES` over.
+household vault is a few cents a month. Because it is not free, `migrate` leaves it off and
+prints a v3 install's `COUNTRIES` with the command that turns it on.
 
 ## No fail2ban in v4.0
 
