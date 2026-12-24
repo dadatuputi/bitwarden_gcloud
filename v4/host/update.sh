@@ -8,6 +8,7 @@ set -eu
 BOOTSTRAP=0
 [ "${1:-}" = --bootstrap ] && BOOTSTRAP=1
 require_mount
+lock
 mkdir -p "$STATE/seen"
 FAILED=0
 
@@ -27,31 +28,38 @@ prune() { # prune <repo>: keep the current and previous digests only
 	find "$STATE/seen" -type f -mtime +60 -delete 2>/dev/null || true
 }
 
+# Callers run this from || or if, where set -e does not apply, so every step
+# that matters is checked by hand.
 adopt() { # adopt <unit> <new ref>
 	unit=$1; new=$2; old=$(digest_of "$unit")
-	copy=
 	if [ "$unit" = vaultwarden ]; then
-		systemctl stop vaultwarden.service
-		copy="$STATE/precopy"
-		rm -rf "$copy"; mkdir -p "$copy"
-		cp -a "$DATA"/db.sqlite3* "$copy"/ 2>/dev/null || true
+		sh /var/lib/bwgc/backup.sh || { log "the backup before the update failed; not updating"; return 1; }
+		systemctl stop vaultwarden.service || return 1
+		rm -rf "$STATE/precopy" && mkdir -p "$STATE/precopy" || return 1
+		if ! cp -a "$DATA"/db.sqlite3* "$STATE/precopy"/ || ! same "$DATA/db.sqlite3" "$STATE/precopy/db.sqlite3"; then
+			log "could not copy the database before the update; not updating"
+			rm -rf "$STATE/precopy"; systemctl start vaultwarden.service
+			return 1
+		fi
 	fi
-	set_digest "$unit" "$new"
+	printf '%s\n' "$old" > "$STATE/$unit.updating" || return 1
+	set_digest "$unit" "$new" || return 1
 	systemctl restart "$unit.service"
 	if wait_healthy "$unit" 150; then
 		log "$unit now runs $new"
-		[ -n "$copy" ] && rm -rf "$copy"
+		rm -rf "$STATE/precopy" "$STATE/$unit.updating"
 		return 0
 	fi
 	log "$unit is not healthy on $new; going back to $old"
-	if [ "$unit" = vaultwarden ]; then
-		systemctl stop vaultwarden.service
-		rm -f "$DATA"/db.sqlite3 "$DATA"/db.sqlite3-wal "$DATA"/db.sqlite3-shm
-		cp -a "$copy"/. "$DATA"/
+	systemctl stop "$unit.service"
+	if [ "$unit" = vaultwarden ] && ! put_back_copy; then
+		log "COULD NOT PUT THE DATABASE BACK: the copy is in $STATE/precopy; $unit stays stopped"
+		return 1
 	fi
-	printf '%s\n' "$new" > "$STATE/rejected"
+	printf '%s\n' "$new" > "$STATE/$unit.rejected"
 	set_digest "$unit" "$old"
-	rm -f "$STATE/$unit.prev"
+	rm -f "$STATE/$unit.prev" "$STATE/$unit.updating"
+	rm -rf "$STATE/precopy"
 	systemctl restart "$unit.service"
 	wait_healthy "$unit" 150 || log "$unit is not healthy on $old either"
 	return 1
@@ -70,7 +78,7 @@ check_unit() { # check_unit <unit> <repo:tag>
 		return 1
 	fi
 	[ "$new" = "$cur" ] && return 0
-	[ "$new" = "$(cat "$STATE/rejected" 2>/dev/null)" ] && { log "$new failed before; waiting for another"; return 0; }
+	[ "$new" = "$(cat "$STATE/$unit.rejected" 2>/dev/null)" ] && { log "$new failed before; waiting for another"; return 0; }
 
 	if ! verify "$unit" "$new"; then
 		log "REFUSED $new: verification failed"
@@ -88,9 +96,6 @@ check_unit() { # check_unit <unit> <repo:tag>
 		set_digest "$unit" "$new"
 		log "$unit pinned to $new"
 		return 0
-	fi
-	if [ "$unit" = vaultwarden ]; then
-		sh /var/lib/bwgc/backup.sh || log "the backup before the update failed; updating anyway"
 	fi
 	adopt "$unit" "$new"
 }

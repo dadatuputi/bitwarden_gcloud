@@ -62,5 +62,8 @@ docker run --rm --network "$P" --user 1000:1000 --read-only --cap-drop ALL --tmp
 	-e SMTP_USERNAME=alerts -e SMTP_PASSWORD="$PW" -e ALERT_EMAIL=me@example.test "$IMG" bwgc check > "$T/out" 2>&1 || true
 check "a certificate the image does not trust delivers nothing" '[ "$(count 18025)" = 1 ] && grep -q "could not send the alert" "$T/out"'
 
+alert off starttls.mail.test -e SMTP_PASSWORD="$PW"
+check "no TLS with a login sends nothing" '[ "$(count 18025)" = 1 ] && grep -q "would send the mail login in clear" "$T/out"'
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

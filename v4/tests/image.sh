@@ -95,8 +95,11 @@ check "restored: the second account is gone" '! prelogin second@example.test | g
 check "restored: the attachment folder is back" '[ "$(docker run --rm -v "$T/data:/d:ro" --entrypoint sh "$IMG" -c "test -d /d/attachments/x && echo y")" = y ]'
 
 out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled \
-	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
+	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" -e SIGNUPS_ALLOWED=false "$IMG" bwgc check 2>&1 || true)
 check "check reports all good on a healthy host" '[ "$out" = "bwgc check: all good" ]'
+out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e DOMAIN=vault.test \
+	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
+check "check flags open sign-ups" 'printf "%s" "$out" | grep -q "sign-ups are open: anyone who finds https://vault.test"'
 out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=117 -e UPDATE_STRATEGY= "$IMG" bwgc check 2>&1 || true)
 check "check flags an old COS and updates off" 'printf "%s" "$out" | grep -q "out of support" && printf "%s" "$out" | grep -q "automatic updates are off"'
 check "verify refuses a tag" '! docker run --rm --network none "$IMG" bwgc verify-bwgc ghcr.io/a/b:1 >/dev/null 2>&1'

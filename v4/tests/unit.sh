@@ -169,6 +169,8 @@ check "resolve_digest follows the token challenge" '[ "$(PATH="$T/bin:$PATH" res
 ( . "$V4/release.env"
   check "default image comes from release.env" 'grep -qx " *BWGC_IMAGE=.$BWGC_REPO:$BWGC_CHANNEL." "$T/cc-default.yaml"'
   check "default signer comes from release.env" 'grep -qF "$BWGC_SIGNER" "$T/cc-default.yaml"'
+  check "the host's cosign image is the one the bwgc image is built with" 'grep -qx "FROM $COSIGN_IMAGE AS cosign" "$V4/image/Dockerfile"'
+  check "the signer accepts master and release tags only" '(for r in refs/heads/master refs/tags/v4.0.0 refs/tags/v4.12.3; do printf "%s\n" "https://github.com/dadatuputi/bitwarden_gcloud/.github/workflows/v4.yml@$r" | grep -qE "$BWGC_SIGNER" || exit 1; done; for r in refs/heads/master-x refs/heads/v4 refs/tags/v4.0.0-rc.1 refs/tags/v4.1; do printf "%s\n" "https://github.com/dadatuputi/bitwarden_gcloud/.github/workflows/v4.yml@$r" | grep -qE "$BWGC_SIGNER" && exit 1; done; true)'
   echo "$pass $fail" > "$T/sub" )
 read -r pass fail < "$T/sub"
 

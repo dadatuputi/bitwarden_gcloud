@@ -1,6 +1,6 @@
 # Sourced by the other host scripts. /var/lib/bwgc/config sets:
 #   HOST_VERSION MOUNT DOMAIN EMAIL ACME_CA
-#   BWGC_IMAGE BWGC_INITIAL BWGC_SIGNER VW_IMAGE VW_INITIAL VW_DELAY_DAYS
+#   BWGC_IMAGE BWGC_INITIAL BWGC_SIGNER COSIGN_IMAGE VW_IMAGE VW_INITIAL VW_DELAY_DAYS
 #   BACKUP_BUCKET BACKUP_PREFIX BACKUP_KEEP BACKUP_RETENTION_DAYS
 CONFIG=${BWGC_CONFIG:-/var/lib/bwgc/config}
 # shellcheck disable=SC1090
@@ -19,6 +19,7 @@ require_mount() {
 }
 
 now() { date -u +%s; }
+same() { [ -s "$1" ] && [ "$(cksum < "$1")" = "$(cksum < "$2" 2>/dev/null)" ]; }
 stamp() { now > "$STATE/$1"; }
 
 # The image a unit runs: repo@sha256:..., from the state file.
@@ -41,13 +42,31 @@ export BWGC_SIGNER BACKUP_AGE_RECIPIENT
 
 # A job container from the trusted bwgc image: non-root, no capabilities.
 job() { # job <docker run options...> -- <bwgc args...>
-	opts=
-	while [ $# -gt 0 ] && [ "$1" != -- ]; do opts="$opts $1"; shift; done
-	[ "${1:-}" = -- ] && shift
-	# shellcheck disable=SC2086
+	img=$(digest_of bwgc); n=$#; past=0
+	while [ "$n" -gt 0 ]; do
+		a=$1; shift; n=$((n - 1))
+		if [ "$past" = 0 ] && [ "$a" = -- ]; then set -- "$@" "$img" bwgc; past=1; else set -- "$@" "$a"; fi
+	done
 	docker run --rm --user 1000:1000 --read-only --cap-drop ALL \
-		--security-opt no-new-privileges --pids-limit 100 \
-		--log-driver none $opts "$(digest_of bwgc)" bwgc "$@"
+		--security-opt no-new-privileges --pids-limit 100 --log-driver none "$@"
+}
+
+# The first bwgc image is checked by the cosign image the install pinned:
+# until it passes, there is no trusted bwgc image to check with.
+verify_initial() { # verify_initial <repo@sha256:...>
+	docker run --rm --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
+		--network bwgc --memory 192m --tmpfs /tmp -e HOME=/tmp --log-driver none "$COSIGN_IMAGE" \
+		verify --certificate-identity-regexp "$BWGC_SIGNER" \
+		--certificate-oidc-issuer https://token.actions.githubusercontent.com "$1" >/dev/null
+}
+
+# Update, backup, check and the OS reboot take turns. A script that another
+# one runs inherits the lock.
+lock() {
+	[ -n "${BWGC_LOCKED:-}" ] && return 0
+	exec 9> "${BWGC_RUN:-/run}/bwgc.lock"
+	flock -w 10800 9 || die "another bwgc job has held the lock for 3 hours"
+	BWGC_LOCKED=1; export BWGC_LOCKED
 }
 
 # Verify with the cosign inside the currently trusted bwgc image.
@@ -75,3 +94,15 @@ wait_healthy() { # wait_healthy <unit> <seconds>
 	return 1
 }
 
+
+# The database copy adopt() took before an update goes back in place. The data
+# it replaces is moved aside, not deleted.
+put_back_copy() {
+	aside=$STATE/failed-update-$(date -u +%Y%m%dT%H%M%SZ)
+	mkdir -p "$aside" || return 1
+	for f in "$DATA"/db.sqlite3 "$DATA"/db.sqlite3-wal "$DATA"/db.sqlite3-shm; do
+		[ ! -e "$f" ] || mv "$f" "$aside"/ || return 1
+	done
+	cp -a "$STATE/precopy"/. "$DATA"/ && same "$STATE/precopy/db.sqlite3" "$DATA/db.sqlite3" || return 1
+	log "database from before the update put back; the replaced one is in $aside"
+}

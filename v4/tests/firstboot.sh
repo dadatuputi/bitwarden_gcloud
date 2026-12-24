@@ -41,7 +41,7 @@ pull) [ ! -e "$FB/pull-fails" ] ;;
 image) cat "$FB/tag-$(printf '%s' "$3" | tr '/:' '__')" ;;
 exec)
 	case "$*" in
-	*"/vaultwarden backup") : > "$MNT/data/db_20261224_000000.sqlite3" ;;
+	*"/vaultwarden backup") [ ! -e "$FB/backup-fails" ] && : > "$MNT/data/db_20261224_000000.sqlite3" ;;
 	*" curl "*) [ "$(cat "$FB/health")" = ok ] ;;
 	esac ;;
 run)
@@ -53,6 +53,7 @@ run)
 	case "$cmd" in
 	"") ;;
 	"bwgc verify-"*) [ ! -e "$FB/verify-fails" ] ;;
+	"verify "*) [ ! -e "$FB/initial-fails" ] ;;
 	"bwgc backup") echo x > "$MNT/backups/bwgc-20261224.tar.gz"; echo bwgc-20261224.tar.gz ;;
 	"bwgc check") echo "all checks passed" ;;
 	*) echo "docker shim: unknown job $cmd" >&2; exit 1 ;;
@@ -82,9 +83,9 @@ export PATH
 # new_disk <name> [config edits...]: an empty disk and its own config and fake state.
 new_disk() {
 	n=$1; shift
-	MNT=$T/$n/disk FB=$T/$n/fb BWGC_CONFIG=$T/$n/config
-	export MNT FB BWGC_CONFIG
-	mkdir -p "$MNT" "$FB"
+	MNT=$T/$n/disk FB=$T/$n/fb BWGC_CONFIG=$T/$n/config BWGC_RUN=$T/$n/run
+	export MNT FB BWGC_CONFIG BWGC_RUN
+	mkdir -p "$MNT" "$FB" "$BWGC_RUN"
 	sed "s#^MOUNT=.*#MOUNT='$MNT'#" "$T/lib/config" > "$BWGC_CONFIG"
 	for e; do printf '%s\n' "$e" >> "$BWGC_CONFIG"; done
 	echo ok > "$FB/health"
@@ -124,7 +125,7 @@ check "check.sh succeeds on a new disk" 'run_ check.sh && grep -q "all checks pa
 tag "$R:4" "$B2"
 check "a healthy new bwgc is adopted" 'run_ update.sh && [ "$(st bwgc.digest)" = "$B2" ] && [ "$(st bwgc.prev)" = "$B1" ]'
 tag "$R:4" "$B1"; echo bad > "$FB/health"
-check "an unhealthy new bwgc is reverted" '! run_ update.sh && [ "$(st bwgc.digest)" = "$B2" ] && [ "$(st rejected)" = "$B1" ]'
+check "an unhealthy new bwgc is reverted" '! run_ update.sh && [ "$(st bwgc.digest)" = "$B2" ] && [ "$(st bwgc.rejected)" = "$B1" ]'
 echo ok > "$FB/health"
 check "a rejected digest is not tried again" 'run_ update.sh && [ "$(st bwgc.digest)" = "$B2" ]'
 tag "$R:4" "$B2"
@@ -132,7 +133,26 @@ tag "$R:4" "$B2"
 tag "$VR:latest-alpine" "$V2"
 check "a new vaultwarden waits out the delay" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V1" ] && grep -q "adopting it in" "$T/out"'
 echo 0 > "$MNT/state/seen/$(printf %064d 2)"
+echo "db on v1" > "$MNT/data/db.sqlite3"
 check "after the delay it is backed up and adopted" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V2" ] && grep -q "archived" "$T/out"'
+check "  and the copy taken before it is cleared" '[ ! -e "$MNT/state/precopy" ] && [ ! -e "$MNT/state/vaultwarden.updating" ]'
+
+V3=$(d $VR 3); tag "$VR:latest-alpine" "$V3"; echo 0 > "$MNT/state/seen/$(printf %064d 3)"
+echo "db on v2" > "$MNT/data/db.sqlite3"
+touch "$FB/backup-fails"; : > "$FB/calls"
+check "no Vaultwarden update when the backup before it fails" '! run_ update.sh && [ "$(st vaultwarden.digest)" = "$V2" ] && grep -q "not updating" "$T/out" && ! called "systemctl stop vaultwarden"'
+rm -f "$FB/backup-fails"; echo bad > "$FB/health"; : > "$FB/calls"
+check "an unhealthy new vaultwarden is reverted" '! run_ update.sh && [ "$(st vaultwarden.digest)" = "$V2" ] && [ "$(st vaultwarden.rejected)" = "$V3" ]'
+check "  with the database from before it put back, the replaced one kept aside" '[ "$(cat "$MNT/data/db.sqlite3")" = "db on v2" ] && [ "$(cat "$MNT"/state/failed-update-*/db.sqlite3)" = "db on v2" ] && [ ! -e "$MNT/state/vaultwarden.updating" ]'
+check "  and a bwgc rejection is still remembered" '[ "$(st bwgc.rejected)" = "$B1" ]'
+echo ok > "$FB/health"
+
+mkdir -p "$MNT/state/precopy"; echo "db before the cut" > "$MNT/state/precopy/db.sqlite3"
+echo "db half migrated" > "$MNT/data/db.sqlite3"
+printf '%s\n' "$V2" > "$MNT/state/vaultwarden.updating"; printf '%s\n' "$V3" > "$MNT/state/vaultwarden.digest"
+check "pre finishes an update a reboot cut off: the image before it" 'host run.sh pre vaultwarden && [ "$(st vaultwarden.digest)" = "$V2" ] && [ ! -e "$MNT/state/vaultwarden.updating" ]'
+check "  and the database from before it" '[ "$(cat "$MNT/data/db.sqlite3")" = "db before the cut" ]'
+tag "$VR:latest-alpine" "$V2"
 
 touch "$FB/verify-fails"; tag "$R:4" "$(d $R 3)"
 check "an image that fails verification is refused" '! run_ update.sh && [ "$(st bwgc.digest)" = "$B2" ] && grep -q REFUSED "$T/out"'
@@ -146,6 +166,10 @@ tag "$R:4" "$B1"
 
 
 # --- first boot without a pinned Vaultwarden, vaultwarden unit first ----------------
+new_disk unsigned-initial
+touch "$FB/initial-fails"
+check "pre refuses an install digest without a valid signature" '! host run.sh pre bwgc && [ ! -e "$MNT/state/bwgc.digest" ] && grep -q REFUSED "$T/out"'
+
 new_disk bootstrap
 check "run.sh pre vaultwarden alone succeeds on an empty disk" 'host run.sh pre vaultwarden'
 check "it pins the verified tag digest" '[ "$(st vaultwarden.digest)" = "$V1" ] && called "bwgc verify-vaultwarden $V1"'

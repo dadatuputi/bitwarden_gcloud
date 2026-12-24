@@ -21,8 +21,10 @@ The v3 instance is stopped, not deleted, so you can go back with one command.
 From Cloud Shell, in a fresh clone:
 
 ```sh
-v4/bwgc.sh migrate --instance bitwarden --zone ZONE
+v4/bwgc.sh migrate --instance bitwarden --zone ZONE --alert-email you@example.com
 ```
+
+`--alert-email` sets up Google's outage alert (see [install](install.md)); leave it out to skip it.
 
 It:
 

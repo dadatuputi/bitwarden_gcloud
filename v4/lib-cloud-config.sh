@@ -1,7 +1,7 @@
 # Emits the v4 cloud-config. Sourced by bwgc.sh and the tests.
 # Settings come from the caller's variables:
 #   DISK_NAME MOUNT REBOOT_TIME DOMAIN EMAIL ACME_CA
-#   BWGC_IMAGE BWGC_INITIAL BWGC_SIGNER VW_IMAGE VW_INITIAL VW_DELAY_DAYS
+#   BWGC_IMAGE BWGC_INITIAL BWGC_SIGNER COSIGN_IMAGE VW_IMAGE VW_INITIAL VW_DELAY_DAYS
 #   BACKUP_BUCKET BACKUP_PREFIX BACKUP_KEEP BACKUP_RETENTION_DAYS BACKUP_TIME BACKUP_AGE_RECIPIENT
 
 V4_DIR=${V4_DIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
@@ -12,7 +12,7 @@ sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 indent() { sed "s/^/$1/"; }
 
 emit_config() {
-	for k in HOST_VERSION MOUNT DOMAIN EMAIL ACME_CA BWGC_IMAGE BWGC_INITIAL BWGC_SIGNER \
+	for k in HOST_VERSION MOUNT DOMAIN EMAIL ACME_CA BWGC_IMAGE BWGC_INITIAL BWGC_SIGNER COSIGN_IMAGE \
 		VW_IMAGE VW_INITIAL VW_DELAY_DAYS BACKUP_BUCKET BACKUP_PREFIX BACKUP_KEEP BACKUP_RETENTION_DAYS BACKUP_AGE_RECIPIENT; do
 		eval "v=\${$k:-}"
 		# shellcheck disable=SC2154
@@ -45,8 +45,7 @@ container_unit() { # container_unit <name> <description>
 [Unit]
 Description=$2
 After=docker.service bwgc-firewall.service
-Requires=docker.service
-Wants=bwgc-firewall.service
+Requires=docker.service bwgc-firewall.service
 RequiresMountsFor=$MOUNT
 StartLimitIntervalSec=0
 

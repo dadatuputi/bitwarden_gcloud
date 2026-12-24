@@ -109,6 +109,15 @@ cleanup() {
 	if [ -n "${ORDER0:-}" ] && [ "$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)' 2>/dev/null)" != "$ORDER0" ]; then
 		del "policy order change on" default compute networks update default --network-firewall-policy-enforcement-order "$ORDER0"
 	fi
+	for u in $(g monitoring policies list --filter="displayName~$P" --format='value(name)' 2>/dev/null); do
+		del "alert policy" "$u" monitoring policies delete "$u"
+	done
+	for u in $(g monitoring uptime list-configs --filter="displayName~$P" --format='value(name)' 2>/dev/null); do
+		del "uptime check" "$u" monitoring uptime delete "$u"
+	done
+	for u in $(g beta monitoring channels list --filter='displayName="bwgc alerts"' --format='value(name)' 2>/dev/null); do
+		case " ${CH0:-} " in *" $u "*) ;; *) del "notification channel" "$u" beta monitoring channels delete "$u" ;; esac
+	done
 	if g storage buckets describe "gs://$BUCKET" >/dev/null 2>&1; then
 		del bucket "$BUCKET" storage rm -r "gs://$BUCKET"
 	fi
@@ -124,6 +133,7 @@ cleanup() {
 	if [ -n "$left" ]; then echo "LEFT BEHIND: $left" >&2; else echo "nothing left behind"; fi
 }
 if [ -n "$CLEAN_ID" ]; then cleanup; exit 0; fi
+CH0=$(g beta monitoring channels list --filter='displayName="bwgc alerts"' --format='value(name)' 2>/dev/null | tr '\n' ' ' || true)
 ORDER0=$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)' 2>/dev/null || true)
 
 JOURNAL='sudo journalctl -b --no-pager -n 400 -u vaultwarden -u bwgc -u bwgc-update -u bwgc-backup -u bwgc-check -u bwgc-firewall -u cloud-init -u cloud-final; sudo docker ps -a; sudo ls -la /mnt/disks/bwgc/state'
@@ -262,6 +272,8 @@ fresh() {
 		else
 			fail "Let's Encrypt staging certificate (got: $(issuer_of "$DOMAIN" "$IP"))"
 		fi
+		expect "$(g monitoring uptime list-configs --filter="displayName~$I" --format='value(httpCheck.path)')" /alive "an uptime check on /alive"
+		expect_in "$(g monitoring policies list --filter="displayName~$I" --format='value(displayName)')" "is down" "an alert policy for it"
 	fi
 
 	say "Host and containers"
@@ -389,7 +401,10 @@ EOF
 
 	say "Weekly check"
 	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
-	expect "$out" "bwgc check: all good" "the check finds nothing wrong"
+	expect_in "$out" "sign-ups are open" "the check flags open sign-ups"
+	must "bwgc.sh env closes sign-ups" B env --instance "$I" set SIGNUPS_ALLOWED=false
+	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
+	expect "$out" "bwgc check: all good" "then the check finds nothing wrong"
 
 	say "Country block in Google's firewall"
 	here=$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^loc=//p')

@@ -5,6 +5,7 @@ set -eu
 . /var/lib/bwgc/lib.sh
 
 require_mount
+lock
 mkdir -p "$BACKUPS"
 chown 1000:1000 "$BACKUPS"
 
@@ -18,6 +19,7 @@ rm -f "$DATA"/db_*.sqlite3
 [ -s "$BACKUPS/$name" ] || die "no archive $name"
 wc -c < "$BACKUPS/$name" | tr -d ' ' > "$STATE/last-backup-bytes"
 log "archived $name"
+ls -1t "$BACKUPS"/bwgc-*.tar.gz* 2>/dev/null | tail -n +$(( ${BACKUP_KEEP:-7} + 1 )) | xargs -r rm -f
 
 if [ -n "${BACKUP_BUCKET:-}" ]; then
 	token=$(curl -sf --max-time 10 -H 'Metadata-Flavor: Google' \
@@ -28,12 +30,12 @@ if [ -n "${BACKUP_BUCKET:-}" ]; then
 	encoded=$(printf '%s' "$object" | sed 's#/#%2F#g')
 	code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 600 --retry 3 -X POST \
 		-H "Authorization: Bearer $token" -H 'Content-Type: application/octet-stream' \
-		--data-binary "@$BACKUPS/$name" \
+		--upload-file "$BACKUPS/$name" \
 		"https://storage.googleapis.com/upload/storage/v1/b/$BACKUP_BUCKET/o?uploadType=media&ifGenerationMatch=0&name=$encoded")
-	[ "$code" = 200 ] || die "upload of $object to gs://$BACKUP_BUCKET failed (HTTP $code)"
+	# 412: a retry found the object an earlier attempt already wrote.
+	[ "$code" = 200 ] || [ "$code" = 412 ] || die "upload of $object to gs://$BACKUP_BUCKET failed (HTTP $code)"
 	stamp last-upload-ok
 	log "uploaded gs://$BACKUP_BUCKET/$object"
 fi
 
-ls -1t "$BACKUPS"/bwgc-*.tar.gz* 2>/dev/null | tail -n +$(( ${BACKUP_KEEP:-7} + 1 )) | xargs -r rm -f
 stamp last-backup-ok

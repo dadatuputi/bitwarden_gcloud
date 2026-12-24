@@ -56,6 +56,7 @@ IMAGE_FAMILY=
 FROM=
 AGE_IDENTITY=
 DROP_TUNNEL=0
+ALERT_TO=
 DROP_BACKUP_METHOD=0
 DELETE_OLD=0
 ENV_TARGET=vaultwarden
@@ -98,6 +99,7 @@ while [ $# -gt 0 ]; do
 	--to) TO_INSTANCE=$2; shift 2 ;;
 	--domain) DOMAIN=$2; shift 2 ;;
 	--email) EMAIL=$2; shift 2 ;;
+	--alert-email) ALERT_TO=$2; shift 2 ;;
 	--acme-ca) ACME_CA=$2; shift 2 ;;
 	--disk-name) DISK_NAME=$2; shift 2 ;;
 	--disk-size) DISK_SIZE=$2; shift 2 ;;
@@ -289,6 +291,38 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 	echo "the firewall drops HTTPS from $codes"
 }
 
+# Google checks https://DOMAIN/alive from three US locations every 15 minutes
+# and mails ALERT_TO when it fails: the outage alert the instance can't send.
+ensure_uptime() { # ensure_uptime <instance>
+	[ -n "$ALERT_TO" ] || { echo "no --alert-email: no outage alert set up"; return 0; }
+	gc services enable monitoring.googleapis.com >/dev/null
+	name="bwgc $1 ($DOMAIN)"
+	id=$(gc monitoring uptime list-configs --filter="displayName=\"$name\"" --format='value(name)' | head -1)
+	if [ -z "$id" ]; then
+		id=$(gc monitoring uptime create "$name" --resource-type=uptime-url \
+			--resource-labels="host=$DOMAIN,project_id=$PROJECT" --protocol=https --path=/alive \
+			--period=15 --regions=usa-iowa,usa-oregon,usa-virginia --format='value(name)')
+	fi
+	[ -n "$id" ] || return 1
+	ch=$(gc beta monitoring channels list --filter="labels.email_address=\"$ALERT_TO\"" --format='value(name)' | head -1)
+	[ -n "$ch" ] || ch=$(gc beta monitoring channels create --type=email --display-name="bwgc alerts" \
+		--channel-labels="email_address=$ALERT_TO" --format='value(name)')
+	[ -n "$ch" ] || return 1
+	if [ -z "$(gc monitoring policies list --filter="displayName=\"$name is down\"" --format='value(name)')" ]; then
+		gc monitoring policies create --notification-channels="$ch" --policy="$(cat <<EOF
+{"displayName": "$name is down", "combiner": "OR",
+ "conditions": [{"displayName": "/alive fails",
+  "conditionThreshold": {
+   "filter": "metric.type=\"monitoring.googleapis.com/uptime_check/check_passed\" AND resource.type=\"uptime_url\" AND metric.label.check_id=\"${id##*/}\"",
+   "aggregations": [{"alignmentPeriod": "1200s", "perSeriesAligner": "ALIGN_NEXT_OLDER",
+     "crossSeriesReducer": "REDUCE_COUNT_FALSE", "groupByFields": ["resource.label.*"]}],
+   "comparison": "COMPARISON_GT", "thresholdValue": 1, "duration": "600s", "trigger": {"count": 1}}}]}
+EOF
+)" >/dev/null
+	fi
+	echo "Google checks https://$DOMAIN/alive every 15 minutes and mails $ALERT_TO when it fails"
+}
+
 ensure_address() { # ensure_address <name> -> sets ADDRESS
 	ADDRESS=
 	[ "$STATIC_IP" -eq 1 ] || return 0
@@ -343,6 +377,7 @@ cmd_install() {
 	need_zone
 	[ -n "$DOMAIN" ] || die "pass --domain"
 	[ -n "$EMAIL" ] || die "pass --email (an address for Let's Encrypt, or 'internal')"
+	[ -n "$ALERT_TO" ] || [ "$EMAIL" = internal ] || ALERT_TO=$EMAIL
 	valid domain "$DOMAIN" '*.*'
 	case "$DOMAIN" in *[!A-Za-z0-9.-]*) die "domain is not valid: $DOMAIN" ;; esac
 	[ -n "$NAME" ] || NAME=bwgc
@@ -374,6 +409,7 @@ EOF
 	rm -f "$CC" "$SETTINGS"
 	ip=$(gc compute instances describe "$NAME" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
 	wait_ready "$NAME" || die "the vault did not come up; see: $0 status --instance $NAME --zone $ZONE"
+	ensure_uptime "$NAME" || echo "WARNING: the outage alert could not be set up" >&2
 	cat <<EOF
 
 Installed. Point an A record for $DOMAIN at $ip.
@@ -619,6 +655,7 @@ EOF
 	write_cloud_config
 	replace_instance "$INSTANCE" "$new" 1 "bwgc-replaces=$INSTANCE"
 	rm -f "$CC" "$SETTINGS"
+	ensure_uptime "$new" || echo "WARNING: the outage alert could not be set up" >&2
 	if [ -n "$carried" ]; then
 		# A separate run, so set -e holds inside it.
 		sh "$0" countries --instance "$new" --zone "$ZONE" ${PROJECT:+--project "$PROJECT"} ${ACCOUNT:+--account "$ACCOUNT"} \
@@ -705,7 +742,7 @@ cmd_restore() {
 	if [ -n "$AGE_IDENTITY" ]; then
 		vm "$INSTANCE" 'umask 077; sudo sh -c "cat > /dev/shm/bwgc-age-key"' < "$AGE_IDENTITY"
 	fi
-	printf 'NAME=%s\n%s' "$(basename "$file")" "$RESTORE" | vm "$INSTANCE" 'sudo sh -s'
+	printf 'NAME=%s\n%s' "$(sq "$(basename "$file")")" "$RESTORE" | vm "$INSTANCE" 'sudo sh -s'
 	rm -rf "$tmp"
 }
 

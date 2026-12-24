@@ -9,7 +9,10 @@ Nothing needs doing day to day. The host:
   carries GitHub's build attestation from `dani-garcia/vaultwarden`. If the new container is
   not healthy within a few minutes, it goes back to the previous one
 - backs up daily and uploads to the bucket
-- checks itself every Monday and sends mail to `ALERT_EMAIL` when something is wrong: no recent
+- is watched by a Google uptime check, which mails you within about half an hour when the vault
+  stops answering, even if the instance is down
+- checks itself every Monday and sends mail to `ALERT_EMAIL` when something is wrong: open
+  sign-ups, no recent
   backup or upload, no recent image update check, OS updates turned off, an OS release near the
   end of its support, or backups outgrowing the free 5 GB
 

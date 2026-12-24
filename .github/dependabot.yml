@@ -1,4 +1,4 @@
-# Major-version bump PRs for watchtower; the other images follow floating tags.
+# Major-version bump PRs for watchtower (the v3 images follow floating tags), and v4 base images.
 version: 2
 updates:
   - package-ecosystem: docker-compose
@@ -7,5 +7,12 @@ updates:
       interval: weekly
     allow:
       - dependency-name: nickfedor/watchtower
+    cooldown:
+      default-days: 3
+  # The v4 image's Caddy and cosign bases, pinned by digest.
+  - package-ecosystem: docker
+    directory: /v4/image
+    schedule:
+      interval: weekly
     cooldown:
       default-days: 3

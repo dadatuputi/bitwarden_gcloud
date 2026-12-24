@@ -106,6 +106,8 @@ check() {
 		[ "$total" -lt 4000000000 ] || add "backups of this size kept for ${BACKUP_RETENTION_DAYS:-90} days need about $((total / 1000000000)) GB, over the 5 GB free tier"
 	fi
 
+	[ "${SIGNUPS_ALLOWED:-true}" = false ] || add "sign-ups are open: anyone who finds https://${DOMAIN:-the vault} can create an account. Once your accounts exist, run: bwgc.sh env set SIGNUPS_ALLOWED=false"
+
 	if [ -z "$problems" ]; then
 		echo "bwgc check: all good"
 		return 0
@@ -120,7 +122,9 @@ check() {
 mail_alert() {
 	case "${SMTP_SECURITY:-starttls}" in
 	force_tls) url="smtps://$SMTP_HOST:${SMTP_PORT:-465}"; tls= ;;
-	off) url="smtp://$SMTP_HOST:${SMTP_PORT:-25}"; tls= ;;
+	off)
+		[ -z "${SMTP_USERNAME:-}" ] || { log "SMTP_SECURITY=off would send the mail login in clear; not sending"; return 1; }
+		url="smtp://$SMTP_HOST:${SMTP_PORT:-25}"; tls= ;;
 	*) url="smtp://$SMTP_HOST:${SMTP_PORT:-587}"; tls=--ssl-reqd ;;
 	esac
 	from=${SMTP_FROM:-$ALERT_EMAIL}

@@ -18,6 +18,9 @@ metadata server. systemd timers on the host:
 - check the host weekly and send mail when something is wrong
 - reboot into a staged COS update
 
+The timers take turns (one lock), so an update, a backup and a reboot never overlap. Google
+watches the vault from outside with an uptime check and mails you when it stops answering.
+
 COS keeps patching itself (`cos-update-strategy=update_enabled`), so nobody has to pull
 from git to stay patched.
 

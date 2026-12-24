@@ -21,8 +21,18 @@ pre() {
 		|| docker network inspect bwgc >/dev/null
 
 	if [ -z "$(digest_of bwgc)" ]; then
+		verify_initial "$BWGC_INITIAL" || die "REFUSED $BWGC_INITIAL: no valid signature from $BWGC_SIGNER"
 		set_digest bwgc "$BWGC_INITIAL"
 		log "bwgc image pinned to $BWGC_INITIAL from the install"
+	fi
+	# An update cut off by a crash or reboot goes back to the image before it.
+	if [ -s "$STATE/$unit.updating" ]; then
+		old=$(cat "$STATE/$unit.updating")
+		log "an update of $unit did not finish; going back to $old"
+		if [ "$unit" = vaultwarden ] && [ -s "$STATE/precopy/db.sqlite3" ]; then
+			put_back_copy
+		fi
+		set_digest "$unit" "$old"; rm -f "$STATE/$unit.prev" "$STATE/$unit.updating"
 	fi
 
 	case "$unit" in
