@@ -60,7 +60,7 @@ jobs:
               docker tag bwgc-v4:test "$base:$1-24h"
             fi
             docker push -q "$base:$1-24h" >/dev/null
-            docker inspect --format '{{index .RepoDigests 0}}' "$base:$1-24h"
+            docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$base:$1-24h" | grep -m1 "^$base@sha256:"
           }
           A=$(push a "")
           B=$(push b "$(printf 'FROM bwgc-v4:test\nUSER 0\nRUN echo b > /etc/bwgc-version\nUSER 1000:1000\n')")
