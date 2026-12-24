@@ -342,40 +342,111 @@ EOF
 }
 
 # --- replacing an instance -------------------------------------------------------
-# Stops OLD, moves its data disk and address to a new instance built from the
-# current settings, and leaves OLD stopped for a rollback.
-replace_instance() { # replace_instance <old> <new> <old-is-v3: 0|1>
-	old=$1; new=$2
-	natip=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
-	acname=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].name)')
-	tier=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].networkTier)')
-	oldtags=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(tags.items.list())' | tr ';' ',')
-	[ -n "$LABELS" ] || LABELS=$(gc compute instances describe "$old" --zone "$ZONE" --format='value(labels.list())' | tr ';' ',' | tr -d ' ')
-	TAGS=$TAG${oldtags:+,$oldtags}
+# Stops OLD, moves its data disk and address to NEW, and leaves OLD stopped for a
+# rollback. Once OLD is touched, any failure (a gcloud error, a NEW that never
+# turns healthy, an interrupt) runs recover from the EXIT trap: OLD gets its disk
+# and address back and is started, and the script still exits non-zero.
+RECOVER='' OLD='' NEW='' OLD_V3=0 OLD_NATIP='' OLD_ACNAME='' OLD_STOPPED=0 DISK_MOVED=0 AC_MOVED=0 NEW_MADE=0
+
+unique_csv() { # unique_csv <list>... -> one comma-separated list, no repeats
+	printf '%s\n' "$@" | tr ',;' '\n\n' | tr -d ' ' | awk 'NF && !seen[$0]++' | paste -s -d , -
+}
+
+old_answers() {
+	if [ "$OLD_V3" -eq 1 ]; then
+		vm_old "$OLD" 'sudo docker exec bitwarden curl -sf -o /dev/null http://localhost:80/alive' >/dev/null 2>&1
+	else
+		vm "$OLD" 'sudo sh -c ". /var/lib/bwgc/lib.sh; healthy vaultwarden && healthy bwgc"' >/dev/null 2>&1
+	fi
+}
+
+recover() {
+	set +e
+	echo >&2
+	case "$RECOVER" in
+	v3-stack)
+		echo "bwgc.sh: FAILED. Starting the v3 containers on $OLD again." >&2
+		vm_old "$OLD" 'sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1 ;;
+	replace)
+		echo "bwgc.sh: FAILED after $OLD was stopped. Putting $OLD back." >&2
+		if [ "$NEW_MADE" -eq 1 ]; then
+			gc compute instances stop "$NEW" --zone "$ZONE" >/dev/null 2>&1
+			gc compute instances detach-disk "$NEW" --disk "$DISK_NAME" --zone "$ZONE" >/dev/null 2>&1
+			if [ "$AC_MOVED" -eq 1 ]; then
+				ac=$(gc compute instances describe "$NEW" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].name)' 2>/dev/null)
+				[ -z "$ac" ] || gc compute instances delete-access-config "$NEW" --zone "$ZONE" --access-config-name "$ac" >/dev/null 2>&1
+			fi
+		fi
+		[ "$DISK_MOVED" -eq 0 ] || gc compute instances attach-disk "$OLD" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null 2>&1
+		[ "$AC_MOVED" -eq 0 ] || gc compute instances add-access-config "$OLD" --zone "$ZONE" --address "$OLD_NATIP" >/dev/null 2>&1
+		[ "$OLD_STOPPED" -eq 0 ] || gc compute instances start "$OLD" --zone "$ZONE" >/dev/null 2>&1 ;;
+	esac
+	printf 'waiting for %s' "$OLD" >&2
+	i=0
+	until old_answers; do
+		i=$((i + 1))
+		if [ "$i" -ge "${BWGC_WAIT_TRIES:-60}" ]; then
+			printf ' no answer\n' >&2
+			echo "bwgc.sh: $OLD did not come back on its own. Nothing on the data disk was deleted. By hand:" >&2
+			[ "$NEW_MADE" -eq 0 ] || echo "    gcloud compute instances stop $NEW --zone $ZONE; gcloud compute instances detach-disk $NEW --disk $DISK_NAME --zone $ZONE" >&2
+			[ "$RECOVER" != replace ] || echo "    gcloud compute instances attach-disk $OLD --disk $DISK_NAME --device-name $DISK_NAME --zone $ZONE; gcloud compute instances start $OLD --zone $ZONE" >&2
+			return 1
+		fi
+		printf '.' >&2; sleep "${BWGC_WAIT_SLEEP:-10}"
+	done
+	printf ' up\n' >&2
+	if [ "$OLD_V3" -eq 1 ] && [ "$RECOVER" = replace ]; then
+		vm_old "$OLD" 'sudo sh /var/lib/bwgc/compose.sh pull -q && sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1
+	fi
+	echo "bwgc.sh: $OLD serves the vault again." >&2
+	[ "$NEW_MADE" -eq 0 ] || echo "bwgc.sh: $NEW is stopped and has no data disk; look at it, then delete it." >&2
+}
+on_exit() {
+	st=$1
+	trap - EXIT
+	if [ "$st" -ne 0 ] && [ -n "$RECOVER" ]; then recover || true; fi
+	exit "$st"
+}
+trap 'on_exit $?' EXIT
+trap 'exit 130' INT TERM
+
+describe_old() { # describe_old <instance>: its address and the address's access config
+	OLD=$1
+	OLD_NATIP=$(gc compute instances describe "$OLD" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
+	OLD_ACNAME=$(gc compute instances describe "$OLD" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].name)')
+}
+
+replace_instance() { # replace_instance <old> <new> <old-is-v3: 0|1> [extra metadata]
+	describe_old "$1"; NEW=$2 OLD_V3=$3
+	tier=$(gc compute instances describe "$OLD" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].networkTier)')
+	oldtags=$(gc compute instances describe "$OLD" --zone "$ZONE" --format='value(tags.items.list())')
+	TAGS=$(unique_csv "$TAG" "$oldtags")
+	if [ -z "$LABELS" ]; then
+		LABELS=$(gc compute instances describe "$OLD" --zone "$ZONE" --format='value(labels.list())')
+		LABELS=$(unique_csv "$LABELS")
+	fi
 	ADDRESS=
-	if [ -n "$natip" ]; then
-		ADDRESS=$(gc compute addresses list --filter="address=$natip" --format='value(name)' | head -1)
+	if [ -n "$OLD_NATIP" ]; then
+		ADDRESS=$(gc compute addresses list --filter="address=$OLD_NATIP" --format='value(name)' --limit 1)
 		if [ -z "$ADDRESS" ]; then
-			ADDRESS="$old-ip"
-			gc compute addresses create "$ADDRESS" --addresses "$natip" --region "$REGION" ${tier:+--network-tier "$tier"} >/dev/null
-			echo "reserved $natip as $ADDRESS so the vault keeps its address"
+			ADDRESS="$OLD-ip"
+			gc compute addresses create "$ADDRESS" --addresses "$OLD_NATIP" --region "$REGION" ${tier:+--network-tier "$tier"} >/dev/null
+			echo "reserved $OLD_NATIP as $ADDRESS so the vault keeps its address"
 		fi
 	fi
-	say "Stopping $old and moving its disk and address"
-	gc compute instances stop "$old" --zone "$ZONE" >/dev/null
-	gc compute instances detach-disk "$old" --disk "$DISK_NAME" --zone "$ZONE" >/dev/null
-	if [ -n "$ADDRESS" ] && [ -n "$acname" ]; then
-		gc compute instances delete-access-config "$old" --zone "$ZONE" --access-config-name "$acname" >/dev/null
+	if gc compute instances describe "$NEW" --zone "$ZONE" >/dev/null 2>&1; then die "instance $NEW already exists"; fi
+
+	say "Stopping $OLD and moving its disk and address"
+	RECOVER=replace
+	OLD_STOPPED=1; gc compute instances stop "$OLD" --zone "$ZONE" >/dev/null
+	DISK_MOVED=1; gc compute instances detach-disk "$OLD" --disk "$DISK_NAME" --zone "$ZONE" >/dev/null
+	if [ -n "$ADDRESS" ] && [ -n "$OLD_ACNAME" ]; then
+		AC_MOVED=1; gc compute instances delete-access-config "$OLD" --zone "$ZONE" --access-config-name "$OLD_ACNAME" >/dev/null
 	fi
-	say "Creating $new"
-	if ! create_instance "$new" "${3:+bwgc-replaces=$old}"; then
-		echo "creating $new failed; putting $old back" >&2
-		gc compute instances attach-disk "$old" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null || true
-		[ -n "$ADDRESS" ] && gc compute instances add-access-config "$old" --zone "$ZONE" --address "$natip" >/dev/null || true
-		gc compute instances start "$old" --zone "$ZONE" >/dev/null || true
-		die "nothing changed on the data disk; $old is starting again"
-	fi
-	wait_ready "$new" || echo "WARNING: $new is not answering yet; check: $0 status --instance $new --zone $ZONE" >&2
+	say "Creating $NEW"
+	NEW_MADE=1; create_instance "$NEW" "${4:-}"
+	wait_ready "$NEW" || die "$NEW did not become healthy"
+	RECOVER=
 }
 
 # --- migrate -----------------------------------------------------------------
@@ -383,7 +454,11 @@ V3_CONVERT='
 set -eu
 M=/mnt/disks/bwgc; D=$M/bitwarden_gcloud
 mountpoint -q $M && [ -f $D/docker-compose.yml ] && [ -f $D/.env ] || { echo "NOT_DATA_DISK"; exit 3; }
-[ -e $M/data ] && { echo "ALREADY_CONVERTED"; exit 4; }
+moved=0
+if [ -e $M/data ]; then
+	[ -L $D/bitwarden ] && [ "$(readlink $D/bitwarden)" = ../data ] || { echo "ALREADY_CONVERTED"; exit 4; }
+	moved=1
+fi
 if docker ps --format "{{.Names}}" | grep -qx cloudflared || grep -q "^COMPOSE_FILE=.*tunnel" $D/.env; then
 	[ "$DROP_TUNNEL" = 1 ] || { echo "TUNNEL"; exit 5; }
 fi
@@ -427,8 +502,10 @@ systemctl stop bwgc-supervise.timer bwgc.service 2>/dev/null || true
 sh /var/lib/bwgc/compose.sh down --remove-orphans >/dev/null 2>&1 || true
 docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
 
-mv $D/bitwarden $M/data
-ln -s ../data $D/bitwarden
+if [ $moved = 0 ]; then
+	mv $D/bitwarden $M/data
+	ln -s ../data $D/bitwarden
+fi
 mv $M/vaultwarden.env.tmp $M/vaultwarden.env
 mv $M/bwgc.env.tmp $M/bwgc.env
 mkdir -p $M/caddy/data $M/caddy/config $M/caddy/custom
@@ -449,10 +526,13 @@ cmd_migrate() {
 	status=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(status)') || die "no instance $INSTANCE in $ZONE"
 	[ "$status" = RUNNING ] || die "$INSTANCE is $status; start it first"
 	if [ -z "$DISK_NAME" ]; then
-		DISK_NAME=$(vm_old "$INSTANCE" 'src=$(findmnt -n -o SOURCE /mnt/disks/bwgc) || exit 1; for l in /dev/disk/by-id/google-*; do [ "$(readlink -f "$l")" = "$(readlink -f "$src")" ] && basename "$l" | sed "s/^google-//" && break; done' | tr -d '\r')
+		DISK_NAME=$(vm_old "$INSTANCE" 'src=$(findmnt -n -o SOURCE /mnt/disks/bwgc) || exit 0; for l in /dev/disk/by-id/google-*; do [ "$(readlink -f "$l")" = "$(readlink -f "$src")" ] && basename "$l" | sed "s/^google-//" && break; done; true') \
+			|| die "could not reach $INSTANCE over ssh"
+		DISK_NAME=$(printf '%s' "$DISK_NAME" | tr -d '\r')
 		[ -n "$DISK_NAME" ] || die "$INSTANCE has nothing mounted at $MOUNT. A v3 install that keeps the vault on its boot disk moves to a data disk first: utilities/migrate-to-data-disk.sh"
 	fi
 	[ -n "$IMAGE_FAMILY" ] || IMAGE_FAMILY=$(newest_cos_family)
+	[ -n "$IMAGE_FAMILY" ] || die "no cos-*-lts image found for $ZONE"
 	resolve_images
 	cat <<EOF
 
@@ -466,16 +546,17 @@ EOF
 	ensure_sa; ensure_bucket; ensure_firewall
 
 	say "Converting the data on $INSTANCE"
+	OLD=$INSTANCE OLD_V3=1 RECOVER=v3-stack
 	out=$(printf 'DROP_TUNNEL=%s\nDROP_BACKUP_METHOD=%s\n%s' "$DROP_TUNNEL" "$DROP_BACKUP_METHOD" "$V3_CONVERT" \
 		| vm_old "$INSTANCE" 'sudo sh -s' 2>&1 | tr -d '\r')
 	case "$out" in
 	*CONVERTED*) ;;
 	*)
 		case "$out" in
-		*NOT_DATA_DISK*) die "$INSTANCE is not a data-disk install; run utilities/migrate-to-data-disk.sh first" ;;
-		*ALREADY_CONVERTED*) die "$MOUNT/data already exists on $INSTANCE: converted before? Use rollback or restore" ;;
-		*TUNNEL*) die "$INSTANCE uses the Cloudflare tunnel, which v4 does not carry; pass --drop-tunnel to serve through Caddy instead" ;;
-		*BACKUP_METHOD*) die "$INSTANCE sends backups by $(printf '%s' "$out" | sed -n 's/.*BACKUP_METHOD //p'); v4 backs up to a bucket. Pass --drop-backup-method to accept" ;;
+		*NOT_DATA_DISK*) RECOVER=; die "$INSTANCE is not a data-disk install; run utilities/migrate-to-data-disk.sh first" ;;
+		*ALREADY_CONVERTED*) RECOVER=; die "$MOUNT/data on $INSTANCE exists and is not what v3 runs on; look at the disk before retrying" ;;
+		*TUNNEL*) RECOVER=; die "$INSTANCE uses the Cloudflare tunnel, which v4 does not carry; pass --drop-tunnel to serve through Caddy instead" ;;
+		*BACKUP_METHOD*) RECOVER=; die "$INSTANCE sends backups by $(printf '%s' "$out" | sed -n 's/.*BACKUP_METHOD //p'); v4 backs up to a bucket. Pass --drop-backup-method to accept" ;;
 		*) printf '%s\n' "$out" >&2; die "the conversion failed; check $INSTANCE before retrying" ;;
 		esac ;;
 	esac
@@ -490,7 +571,7 @@ EOF
 	echo "downloaded bwgc-backups/$(basename "$bk")"
 
 	write_cloud_config
-	replace_instance "$INSTANCE" "$new" 1
+	replace_instance "$INSTANCE" "$new" 1 "bwgc-replaces=$INSTANCE"
 	rm -f "$CC" "$SETTINGS"
 	cat <<EOF
 
@@ -507,25 +588,27 @@ cmd_rollback() {
 	need_zone
 	[ -n "$INSTANCE" ] && [ -n "$TO_INSTANCE" ] || die "pass --instance NEW --to OLD"
 	load_settings "$INSTANCE"
-	natip=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
-	acname=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].name)')
+	describe_old "$INSTANCE"; NEW=$TO_INSTANCE OLD_V3=0
 	confirm "Stop $INSTANCE and start $TO_INSTANCE on $DISK_NAME?"
 	say "Moving $DISK_NAME back to $TO_INSTANCE"
-	gc compute instances stop "$INSTANCE" --zone "$ZONE" >/dev/null
-	gc compute instances detach-disk "$INSTANCE" --disk "$DISK_NAME" --zone "$ZONE" >/dev/null
-	if [ -n "$natip" ]; then
-		gc compute instances delete-access-config "$INSTANCE" --zone "$ZONE" --access-config-name "$acname" >/dev/null
-		gc compute instances add-access-config "$TO_INSTANCE" --zone "$ZONE" --address "$natip" >/dev/null
+	RECOVER=replace
+	OLD_STOPPED=1; gc compute instances stop "$INSTANCE" --zone "$ZONE" >/dev/null
+	DISK_MOVED=1; gc compute instances detach-disk "$INSTANCE" --disk "$DISK_NAME" --zone "$ZONE" >/dev/null
+	NEW_MADE=1
+	if [ -n "$OLD_NATIP" ]; then
+		AC_MOVED=1; gc compute instances delete-access-config "$INSTANCE" --zone "$ZONE" --access-config-name "$OLD_ACNAME" >/dev/null
+		gc compute instances add-access-config "$TO_INSTANCE" --zone "$ZONE" --address "$OLD_NATIP" >/dev/null
 	fi
 	gc compute instances attach-disk "$TO_INSTANCE" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null
 	gc compute instances start "$TO_INSTANCE" --zone "$ZONE" >/dev/null
 	printf 'waiting for %s' "$TO_INSTANCE"
 	i=0
-	until vm_old "$TO_INSTANCE" 'systemctl is-active bwgc.service' 2>/dev/null | grep -q '^active'; do
-		i=$((i + 1)); [ $i -lt 60 ] || die "$TO_INSTANCE did not start its stack"
+	until vm_old "$TO_INSTANCE" 'sudo docker exec bitwarden curl -sf -o /dev/null http://localhost:80/alive' >/dev/null 2>&1; do
+		i=$((i + 1)); [ "$i" -lt "${BWGC_WAIT_TRIES:-60}" ] || { printf ' no answer\n'; die "$TO_INSTANCE did not serve the vault"; }
 		printf '.'; sleep "${BWGC_WAIT_SLEEP:-10}"
 	done
 	printf ' up\n'
+	RECOVER=
 	# The v3 instance's cached Vaultwarden may be older than the database v4 ran.
 	vm_old "$TO_INSTANCE" 'sudo sh /var/lib/bwgc/compose.sh pull -q && sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1 \
 		|| echo "WARNING: could not pull the v3 images on $TO_INSTANCE" >&2
@@ -539,6 +622,7 @@ M=/mnt/disks/bwgc; f=/tmp/bwgc-restore; ts=$(date -u +%Y%m%dT%H%M%SZ)
 . /var/lib/bwgc/lib.sh
 systemctl stop vaultwarden.service
 mv $M/data $M/data.before-restore-$ts
+trap "rm -rf $M/data $f $f.tar.gz /dev/shm/bwgc-age-key; mv $M/data.before-restore-$ts $M/data; systemctl start vaultwarden.service; echo RESTORE_FAILED: the previous data is back >&2" EXIT
 mkdir -p $M/data
 case "$NAME" in
 *.age)
@@ -552,7 +636,9 @@ tar -xzf $f -C $M/data
 rm -f $f $M/data/db.sqlite3-wal $M/data/db.sqlite3-shm
 chown -R 1000:1000 $M/data; chmod 700 $M/data
 systemctl start vaultwarden.service
-wait_healthy vaultwarden 150 && echo RESTORED || { echo "vaultwarden is not healthy after the restore" >&2; exit 1; }
+wait_healthy vaultwarden 150 || { echo "vaultwarden is not healthy after the restore" >&2; systemctl stop vaultwarden.service; exit 1; }
+trap - EXIT
+echo RESTORED
 echo "previous data kept in $M/data.before-restore-$ts"
 '
 cmd_restore() {
@@ -579,16 +665,21 @@ cmd_upgrade_os() {
 	load_settings "$INSTANCE"
 	SA=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(serviceAccounts[0].email)')
 	[ -n "$IMAGE_FAMILY" ] || IMAGE_FAMILY=$(newest_cos_family)
-	BWGC_INITIAL=$(vm "$INSTANCE" "sudo cat $MOUNT/state/bwgc.digest" 2>/dev/null | tr -d '\r' || true)
-	[ -n "$BWGC_INITIAL" ] || resolve_images
+	[ -n "$IMAGE_FAMILY" ] || die "no cos-*-lts image found for $ZONE"
+	if [ -z "$BWGC_INITIAL" ]; then
+		BWGC_INITIAL=$(vm "$INSTANCE" "sudo cat $MOUNT/state/bwgc.digest" 2>/dev/null | tr -d '\r' || true)
+		case "$BWGC_INITIAL" in *@sha256:*) ;; *) BWGC_INITIAL= ;; esac
+	fi
+	resolve_images
 	new=${NAME:-$INSTANCE-$(printf '%s' "$IMAGE_FAMILY" | sed 's/^cos-\([0-9]*\)-lts$/\1/')}
 	[ "$new" != "$INSTANCE" ] || die "$INSTANCE already runs $IMAGE_FAMILY; pass --name for the replacement"
 	confirm "Replace $INSTANCE with $new on $IMAGE_FAMILY, with this script's host configuration?"
 	write_cloud_config
-	replace_instance "$INSTANCE" "$new" ""
+	replace_instance "$INSTANCE" "$new" 0
 	rm -f "$CC" "$SETTINGS"
 	if [ "$DELETE_OLD" -eq 1 ]; then
-		gc compute instances delete "$INSTANCE" --zone "$ZONE" >/dev/null && echo "deleted $INSTANCE"
+		gc compute instances delete "$INSTANCE" --zone "$ZONE" >/dev/null
+		echo "deleted $INSTANCE"
 	else
 		echo "$INSTANCE is stopped. Delete it when $new looks right: gcloud compute instances delete $INSTANCE --zone $ZONE"
 	fi
