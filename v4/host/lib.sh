@@ -165,7 +165,7 @@ mail_env() { # mail_env <file>
 secret_mount() { [ ! -f "$SECRETS/SMTP_PASSWORD" ] || echo "-v $SECRETS/SMTP_PASSWORD:/run/secrets/SMTP_PASSWORD:ro"; }
 
 mail_test() { # mail_test <code>: as the weekly check would send it
-	fetch_secrets || [ -d "$SECRETS" ] || return 1
+	[ -d "$SECRETS" ] || fetch_secrets || return 1
 	f=$(mktemp "${BWGC_RUN:-/run}/bwgc-mail.XXXXXX")
 	mail_env "$f"
 	rc=0
