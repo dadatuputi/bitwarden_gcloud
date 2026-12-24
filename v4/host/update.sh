@@ -42,12 +42,14 @@ adopt() { # adopt <unit> <new ref>
 			return 1
 		fi
 	fi
+	live=${BWGC_RUN:-/run}/bwgc-$unit.adopting
+	: > "$live" || return 1
 	printf '%s\n' "$old" > "$STATE/$unit.updating" || return 1
 	set_digest "$unit" "$new" || return 1
 	systemctl restart "$unit.service"
 	if wait_healthy "$unit" 150; then
 		log "$unit now runs $new"
-		rm -rf "$STATE/precopy" "$STATE/$unit.updating"
+		rm -rf "$STATE/precopy" "$STATE/$unit.updating" "$live"
 		return 0
 	fi
 	log "$unit is not healthy on $new; going back to $old"
@@ -58,7 +60,7 @@ adopt() { # adopt <unit> <new ref>
 	fi
 	printf '%s\n' "$new" > "$STATE/$unit.rejected"
 	set_digest "$unit" "$old"
-	rm -f "$STATE/$unit.prev" "$STATE/$unit.updating"
+	rm -f "$STATE/$unit.prev" "$STATE/$unit.updating" "$live"
 	rm -rf "$STATE/precopy"
 	systemctl restart "$unit.service"
 	wait_healthy "$unit" 150 || log "$unit is not healthy on $old either"

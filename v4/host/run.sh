@@ -26,7 +26,8 @@ pre() {
 		log "bwgc image pinned to $BWGC_INITIAL from the install"
 	fi
 	# An update cut off by a crash or reboot goes back to the image before it.
-	if [ -s "$STATE/$unit.updating" ]; then
+	# The marker in /run (tmpfs) says an update is restarting the unit now.
+	if [ -s "$STATE/$unit.updating" ] && [ ! -e "${BWGC_RUN:-/run}/bwgc-$unit.adopting" ]; then
 		old=$(cat "$STATE/$unit.updating")
 		log "an update of $unit did not finish; going back to $old"
 		if [ "$unit" = vaultwarden ] && [ -s "$STATE/precopy/db.sqlite3" ]; then

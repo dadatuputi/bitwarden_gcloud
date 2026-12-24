@@ -22,6 +22,10 @@ on:
         description: Fresh install gets a Let's Encrypt staging certificate for v4-e2e.north.men
         type: boolean
         default: false
+      vm_image:
+        description: Also push this build, signed, as NAME:24h for a long-running test VM (ttl.sh/bwgc-v4-vm-<16+ random chars>)
+        type: string
+        default: ""
   # Weekly rebuild of the newest v4 release on a patched base image.
   schedule:
     - cron: "23 5 * * 2"
@@ -114,6 +118,24 @@ jobs:
           echo "images=$(base64 -w0 /tmp/test-images.env)" >> "$GITHUB_OUTPUT"
           { echo '```'; cat /tmp/test-images.env; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+      # A test VM follows NAME:24h past the 24 hours of one run's images; push
+      # again for a newer one. Anyone can push to ttl.sh: the VM's signature
+      # check is what refuses a stranger's image.
+      - name: Push and sign the test VM image
+        if: github.event_name == 'workflow_dispatch' && inputs.vm_image != '' && github.ref != 'refs/heads/master'
+        env:
+          NAME: ${{ inputs.vm_image }}
+        run: |
+          set -eu
+          printf '%s' "$NAME" | grep -Eqx 'ttl\.sh/bwgc-v4-vm-[a-z0-9]{16,}' || { echo "vm_image must be ttl.sh/bwgc-v4-vm-<16+ lowercase letters or digits>" >&2; exit 1; }
+          docker tag bwgc-v4:test "$NAME:24h"
+          docker push -q "$NAME:24h" >/dev/null
+          ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$NAME:24h" | grep -m1 "^$NAME@sha256:")
+          cosign sign --yes "$ref" >/dev/null
+          cosign verify --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/v4.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref" >/dev/null
+          echo "VM image: $ref" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # The Google Cloud test, in the bwgc-e2e project only, on dispatch from the
   # v4 branch. The service account and its identity pool accept nothing else.
   gce:
@@ -170,51 +192,6 @@ jobs:
           path: v4-gce-logs-*
           if-no-files-found: ignore
           retention-days: 7
-
-  # A signed image a long-running test VM follows, built on every push to the
-  # v4 branch, in bwgc-e2e's own registry: nothing installs follow. CI.md.
-  testimage:
-    needs: test
-    if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/v4' &&
-      vars.V4_GCE_PROVIDER != '' && vars.V4_TEST_REGISTRY != ''
-    runs-on: ubuntu-latest
-    concurrency:
-      group: v4-testimage
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Google Cloud credentials
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          project_id: bwgc-e2e
-          workload_identity_provider: ${{ vars.V4_GCE_PROVIDER }}
-          service_account: ${{ vars.V4_GCE_SA }}
-
-      - name: gcloud
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-
-      - name: Build, push and sign
-        env:
-          REG: ${{ vars.V4_TEST_REGISTRY }}
-        run: |
-          set -eu
-          gcloud auth configure-docker "${REG%%/*}" --quiet
-          docker build --pull --build-arg BWGC_VERSION="v4-test-${GITHUB_SHA::7}" -t "$REG/bwgc:4-test" v4/image
-          docker push -q "$REG/bwgc:4-test" >/dev/null
-          ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REG/bwgc:4-test" | grep -m1 "^$REG/bwgc@sha256:")
-          cosign sign --yes "$ref" >/dev/null
-          cosign verify --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/v4.yml@${GITHUB_REF}" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref" >/dev/null
-          echo "$ref" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Builds, tests, pushes and signs the image installs run. Off until the
   # repository variable V4_PUBLISH is "true". v4/release.env names the image.

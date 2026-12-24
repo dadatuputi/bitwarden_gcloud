@@ -73,7 +73,14 @@ cat > "$T/bin/find" <<'EOF'
 case " $* " in *" -uid "*) exit 0 ;; esac
 exec /usr/bin/find "$@"
 EOF
-printf '#!/bin/sh\nprintf "systemctl %%s\\n" "$*" >> "$FB/calls"\n' > "$T/bin/systemctl"
+cat > "$T/bin/systemctl" <<EOF
+#!/bin/sh
+printf 'systemctl %s\n' "\$*" >> "\$FB/calls"
+case "\$1:\$2" in
+start:vaultwarden.service|restart:vaultwarden.service|start:bwgc.service|restart:bwgc.service)
+	sh "$T/lib/run.sh" pre "\${2%.service}" >> "\$FB/pre.log" 2>&1 ;;
+esac
+EOF
 printf '#!/bin/sh\necho 1000\n' > "$T/bin/stat"
 for c in mountpoint chown sleep; do printf '#!/bin/sh\nexit 0\n' > "$T/bin/$c"; done
 chmod +x "$T"/bin/*
@@ -135,6 +142,7 @@ check "a new vaultwarden waits out the delay" 'run_ update.sh && [ "$(st vaultwa
 echo 0 > "$MNT/state/seen/$(printf %064d 2)"
 echo "db on v1" > "$MNT/data/db.sqlite3"
 check "after the delay it is backed up and adopted" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V2" ] && grep -q "archived" "$T/out"'
+check "  the restart it makes (run.sh pre) does not undo it" 'grep -q "systemctl restart vaultwarden" "$FB/calls" && ! ls "$MNT"/state/failed-update-* >/dev/null 2>&1 && [ ! -e "$MNT/state/vaultwarden.updating" ] && [ ! -e "$BWGC_RUN/bwgc-vaultwarden.adopting" ]'
 check "  and the copy taken before it is cleared" '[ ! -e "$MNT/state/precopy" ] && [ ! -e "$MNT/state/vaultwarden.updating" ]'
 
 V3=$(d $VR 3); tag "$VR:latest-alpine" "$V3"; echo 0 > "$MNT/state/seen/$(printf %064d 3)"
