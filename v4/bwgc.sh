@@ -218,8 +218,18 @@ ensure_bucket() {
 		rm -f "$lc"
 		echo "created gs://$BUCKET in $REGION: deletes after $BACKUP_RETENTION_DAYS days, nothing deletable for $BUCKET_RETENTION_DAYS"
 	fi
-	gc storage buckets add-iam-policy-binding "gs://$BUCKET" --member "serviceAccount:$SA" \
-		--role roles/storage.objectCreator >/dev/null
+	# A new service account can take a minute to be visible to IAM.
+	err=$(mktemp); i=0
+	until gc storage buckets add-iam-policy-binding "gs://$BUCKET" --member "serviceAccount:$SA" \
+		--role roles/storage.objectCreator >/dev/null 2>"$err"; do
+		i=$((i + 1))
+		if [ "$i" -ge 18 ] || ! grep -q 'does not exist' "$err"; then
+			cat "$err" >&2; rm -f "$err"; die "could not let $SA create objects in gs://$BUCKET"
+		fi
+		[ "$i" -gt 1 ] || echo "waiting for the new service account to appear..."
+		sleep 10
+	done
+	rm -f "$err"
 	echo "$SA can create objects in gs://$BUCKET and nothing else"
 }
 
