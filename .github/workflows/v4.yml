@@ -38,6 +38,9 @@ jobs:
       - name: First boot tests
         run: v4/tests/firstboot.sh
 
+      - name: Migrate, rollback and OS upgrade failures
+        run: v4/tests/replace.sh
+
       - name: v3 stack with the Google Cloud test's settings
         run: v4/tests/v3-stack.sh
 

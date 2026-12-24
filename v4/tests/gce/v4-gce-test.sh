@@ -398,13 +398,30 @@ migrate() {
 	must "v3 vault up on the data disk" wait_for "the v3 vault" 300 v3alive
 	IP3=$(ip_of "$V3")
 
+	say "A migration that fails after v3 is stopped puts v3 back"
+	# Compute Engine refuses an upper-case label key, so the create fails once
+	# v3 has been stopped and its disk and address moved.
+	# shellcheck disable=SC2086
+	if B migrate --instance "$V3" --name "$P-migfail" $COMMON --labels "bwgctest=$ID,Bad=x" > "$WORK/migfail.log" 2>&1; then
+		fail "the forced migration failure exits non-zero"
+	else
+		pass "the forced migration failure exits non-zero"
+	fi
+	expect_in "$(cat "$WORK/migfail.log")" "$V3 serves the vault again" "it says v3 is back"
+	expect "$(g compute instances describe "$V3" --zone "$ZONE" --format='value(status)')" RUNNING "v3 is running again"
+	expect "$(ip_of "$V3")" "$IP3" "v3 has its address again"
+	if wait_for "the v3 vault" 300 v3alive; then pass "v3 serves again after the failed migration"; else fail "v3 serves again after the failed migration"; fi
+	out=$(printf '%s\n' "$PRELOGIN" | on3 "$V3" "docker exec -i backup sh -s $E3 http://bitwarden:80")
+	expect_in "$out" 634567 "after the failed migration: the account is there"
+	tail -5 "$WORK/migfail.log" | sed 's/^/       /'
+
 	say "v3 to v4 (bwgc.sh migrate)"
 	# shellcheck disable=SC2086
 	must "bwgc.sh migrate" B migrate --instance "$V3" --name "$M4" $COMMON
 	expect "$(ip_of "$M4")" "$IP3" "v4 took over the v3 address"
 	expect "$(g compute instances describe "$V3" --zone "$ZONE" --format='value(status)')" TERMINATED "the v3 instance is stopped, not deleted"
 	if ls "$WORK"/bwgc-backups/v3-before-v4-*.tar.gz >/dev/null 2>&1; then pass "the pre-migration backup was downloaded"; else fail "the pre-migration backup was downloaded"; fi
-	must "v4 serves the migrated vault" wait_for "the vault" 300 alive4 "$IP3"
+	if wait_for "the vault" 300 alive4 "$IP3"; then pass "v4 serves the migrated vault"; else fail "v4 serves the migrated vault"; fi
 	out=$(printf '%s\n' "$PRELOGIN" | on4 "$M4" "sudo docker exec -i vaultwarden sh -s $E3 http://localhost:8080")
 	expect_in "$out" 634567 "migrated: the account is there"
 	expect "$(on4 "$M4" 'sudo cat /mnt/disks/bwgc/data/attachments/v4test/marker')" "$ID" "migrated: the attachment is there"
