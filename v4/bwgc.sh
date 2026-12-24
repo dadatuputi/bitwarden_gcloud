@@ -293,6 +293,15 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 	for c in $codes; do
 		curl -fsS --max-time 60 "$CB_URL/$c-aggregated.zone" | tr -d '\r' | grep -E '^[0-9.]+/[0-9]+$' > "$tmp/$c" || true
 		[ -s "$tmp/$c" ] || { rm -rf "$tmp"; die "could not fetch the address ranges for $c from $CB_URL"; }
+		# A broken list must not turn into a block on everyone.
+		wide=$(awk -F/ '$2 < 8' "$tmp/$c" | head -1)
+		[ -z "$wide" ] || { rm -rf "$tmp"; die "the list for $c holds $wide, wider than /8: not using it"; }
+		now=$(gc compute firewall-rules list --filter="name~^$TAG-block-$c-" --format='value(sourceRanges.list())' \
+			| tr ',;' '\n\n' | grep -c . || true)
+		got=$(wc -l < "$tmp/$c" | tr -d ' ')
+		if [ "$now" -gt 0 ] && [ "$got" -gt $((now * 3 / 2)) ] && [ -z "${BWGC_CB_FORCE:-}" ]; then
+			rm -rf "$tmp"; die "the list for $c grew from $now to $got ranges; if that is right, run again with BWGC_CB_FORCE=1"
+		fi
 		split -l 4000 "$tmp/$c" "$tmp/$c.part."
 		n=0
 		for part in "$tmp/$c.part."*; do
@@ -592,10 +601,11 @@ docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" > 
 : > $M/vaultwarden.env.tmp
 secrets=
 while IFS= read -r line; do
+	case "$line" in *=*) ;; *) continue ;; esac
 	k=${line%%=*}; v=${line#*=}
 	case "$keys" in *" $k "*) ;; *) continue ;; esac
 	[ -n "$v" ] || continue
-	case "$k" in *TOKEN*|*PASSWORD*|*KEY*|*SECRET*) secrets="$secrets$line
+	case "$k" in *TOKEN|*PASSWORD|*KEY|*SECRET) secrets="$secrets$line
 " ;; *) printf "%s\n" "$line" >> $M/vaultwarden.env.tmp ;; esac
 done < $M/.v3-env
 echo "SECRETS $(printf "%s" "$secrets" | base64 | tr -d "\n")"
@@ -866,7 +876,8 @@ set|unset)
 esac
 '
 # Keys whose values are secrets live in Secret Manager, the rest in the env file.
-is_secret() { case "${1%%=*}" in *TOKEN*|*PASSWORD*|*KEY*|*SECRET*) return 0 ;; esac; return 1; }
+# Vaultwarden's secret settings all end in one of these words (SHOW_PASSWORD_HINT does not).
+is_secret() { case "${1%%=*}" in *TOKEN|*PASSWORD|*KEY|*SECRET|DATABASE_URL) return 0 ;; esac; return 1; }
 secret_edit() { # secret_edit set|unset < KEY=value lines: one new version, the older ones destroyed
 	cur=$(gc secrets versions access latest --secret "$SECRET")
 	while IFS= read -r kv; do
@@ -949,6 +960,9 @@ EOF
 			ask m_sec "Security: starttls, force_tls or off" "$d"
 			case "$m_sec" in starttls|force_tls|off) ;; *) echo "not one of starttls, force_tls, off"; continue ;; esac
 			ask m_user "User name (blank for none)"
+			if [ "$m_sec" = off ] && [ -n "$m_user" ]; then
+				echo "Security 'off' would send the login in clear; use starttls or force_tls."; continue
+			fi
 			m_pass=
 			if [ -n "$m_user" ]; then
 				printf 'Password (not shown): '

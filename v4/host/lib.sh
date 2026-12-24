@@ -118,14 +118,15 @@ recover() { # recover <unit>; the caller holds the lock
 	rm -f "$STATE/$1.prev" "$STATE/$1.updating"
 }
 
-# Vaultwarden's secrets (SMTP_PASSWORD, ADMIN_TOKEN, ...) are one Secret Manager
-# secret, read into memory at each start; none is on the disk.
-SECRETS_ENV=${BWGC_RUN:-/run}/bwgc-secrets.env
+# Vaultwarden's secrets are one Secret Manager secret, read at each start into
+# one file per key in memory, for Vaultwarden's KEY_FILE settings: no value
+# reaches the disk or docker's container config.
+SECRETS=${BWGC_RUN:-/run}/bwgc-secrets
 metadata() { curl -sf --max-time 10 -H 'Metadata-Flavor: Google' "http://169.254.169.254/computeMetadata/v1/$1"; }
 fetch_secrets() {
 	fails=${BWGC_RUN:-/run}/bwgc-secrets.fails
 	n=$(cat "$fails" 2>/dev/null || echo 0)
-	[ "$n" -eq 0 ] || sleep $((n < 10 ? n * 30 : 300))
+	[ "$n" -eq 0 ] || [ -d "$SECRETS" ] || sleep $((n < 10 ? n * 30 : 300))
 	tok=$(metadata instance/service-accounts/default/token | tr -d ' \n' | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p') || tok=
 	proj=$(metadata project/project-id) || proj=
 	resp=
@@ -139,21 +140,36 @@ fetch_secrets() {
 		log "could not read secret $SECRET from Secret Manager (try $((n + 1)))"
 		return 1
 	fi
-	(umask 077; printf '%s' "$data" | base64 -d > "$SECRETS_ENV.tmp") && mv "$SECRETS_ENV.tmp" "$SECRETS_ENV"
-	rm -f "$fails"
+	new=$SECRETS.new; rm -rf "$new"
+	(
+		umask 077; mkdir "$new"
+		printf '%s' "$data" | base64 -d | while IFS= read -r kv || [ -n "$kv" ]; do
+			case "$kv" in *=*) ;; *) continue ;; esac
+			k=${kv%%=*}
+			case "$k" in ""|*[!A-Z0-9_]*) continue ;; esac
+			printf '%s' "${kv#*=}" > "$new/$k"
+		done
+		chown -R 1000:1000 "$new"; chmod 0500 "$new"; chmod 0400 "$new"/* 2>/dev/null || true
+	) || { rm -rf "$new"; log "could not write the secrets"; return 1; }
+	rm -rf "$SECRETS.old"; [ ! -d "$SECRETS" ] || mv "$SECRETS" "$SECRETS.old"
+	mv "$new" "$SECRETS"; rm -rf "$SECRETS.old" "$fails"
 }
 
-# The mail settings and the sign-up setting, not the vault's other secrets.
+# The mail settings and the sign-up setting, not the vault's other secrets;
+# the password stays a file, mounted by secret_mount.
 mail_env() { # mail_env <file>
-	{ cat "$MOUNT/vaultwarden.env"; cat "$SECRETS_ENV" 2>/dev/null; } \
-		| grep -E '^(SMTP_[A-Z_]+|ALERT_EMAIL|SIGNUPS_ALLOWED)=' > "$1" || true
+	grep -E '^(SMTP_[A-Z_]+|ALERT_EMAIL|SIGNUPS_ALLOWED)=' "$MOUNT/vaultwarden.env" | grep -v '^SMTP_PASSWORD=' > "$1" || true
+	[ ! -f "$SECRETS/SMTP_PASSWORD" ] || echo "SMTP_PASSWORD_FILE=/run/secrets/SMTP_PASSWORD" >> "$1"
 }
+secret_mount() { [ ! -f "$SECRETS/SMTP_PASSWORD" ] || echo "-v $SECRETS/SMTP_PASSWORD:/run/secrets/SMTP_PASSWORD:ro"; }
 
 mail_test() { # mail_test <code>: as the weekly check would send it
-	fetch_secrets || return 1
+	fetch_secrets || [ -d "$SECRETS" ] || return 1
 	f=$(mktemp "${BWGC_RUN:-/run}/bwgc-mail.XXXXXX")
 	mail_env "$f"
-	rc=0; job --network bwgc --memory 64m --tmpfs /tmp --env-file "$f" -e "DOMAIN=$DOMAIN" -- mail-test "$1" || rc=$?
+	rc=0
+	# shellcheck disable=SC2046
+	job --network bwgc --memory 64m --tmpfs /tmp --env-file "$f" $(secret_mount) -e "DOMAIN=$DOMAIN" -- mail-test "$1" || rc=$?
 	rm -f "$f"
 	return "$rc"
 }

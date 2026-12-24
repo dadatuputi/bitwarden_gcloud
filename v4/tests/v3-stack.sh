@@ -14,6 +14,7 @@ dc() { ( cd "$D" && BWGC_RESTART_POLICY=no docker compose -p bwgcv3test "$@" ); 
 pass=0; fail=0
 cleanup() {
 	[ "$fail" -eq 0 ] || dc logs --no-color bitwarden 2>/dev/null | tail -20 || true
+	[ "$fail" -eq 0 ] || docker logs vaultwarden 2>&1 | tail -20 || true
 	dc down -v >/dev/null 2>&1 || true
 	docker rm -f vaultwarden >/dev/null 2>&1 || true
 	docker run --rm -v "$M:/m" alpine:3 rm -rf /m/bitwarden_gcloud /m/data /m/backups /m/caddy >/dev/null 2>&1 || true
@@ -66,12 +67,22 @@ check "the data belongs to uid 1000" '[ "$(stat -c %u "$M/data")" = 1000 ]'
 # --- v4's Vaultwarden on the converted data, as run.sh starts it --------------------
 VW=vaultwarden/server:latest-alpine
 $S cp "$M/vaultwarden.env" "$T/vw.env"; $S chmod 644 "$T/vw.env"
+# One file per secret and KEY_FILE settings, as run.sh passes them.
+mkdir -p "$T/sec"; fe=
+while IFS= read -r kv; do
+	[ -n "$kv" ] || continue
+	printf '%s' "${kv#*=}" > "$T/sec/${kv%%=*}"; fe="$fe -e ${kv%%=*}_FILE=/run/secrets/${kv%%=*}"
+done < "$T/secrets.env"
+printf 'admin-token-x' > "$T/sec/ADMIN_TOKEN"; fe="$fe -e ADMIN_TOKEN_FILE=/run/secrets/ADMIN_TOKEN"
+chmod -R a+rX "$T/sec"
+# shellcheck disable=SC2086
 docker run -d --name vaultwarden --user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
-	--env-file "$T/vw.env" --env-file "$T/secrets.env" -e ROCKET_PORT=8080 -e IP_HEADER=X-Real-IP -v "$M/data:/data" "$VW" >/dev/null
+	--env-file "$T/vw.env" -v "$T/sec:/run/secrets:ro" $fe -e ROCKET_PORT=8080 -e IP_HEADER=X-Real-IP -v "$M/data:/data" "$VW" >/dev/null
 check "v4 Vaultwarden starts on the converted data" 'up vaultwarden http://localhost:8080'
 check "migrated: the account is there" 'prelogin vaultwarden http://localhost:8080 c@example.test | grep -q 634567'
 check "migrated: the attachment is there" '[ "$(docker exec vaultwarden cat /data/attachments/v4test/marker)" = marker ]'
-check "migrated: Vaultwarden sees the same SMTP password" '[ "$(docker exec vaultwarden printenv SMTP_PASSWORD)" = "$SMTP_PW" ]'
+check "Vaultwarden takes ADMIN_TOKEN from its file: the admin page is on" '[ "$(docker exec vaultwarden curl -s -o /dev/null -w %{http_code} http://localhost:8080/admin)" = 200 ]'
+check "migrated: Vaultwarden reads the same SMTP password from its file" '[ "$(docker exec vaultwarden cat /run/secrets/SMTP_PASSWORD)" = "$SMTP_PW" ] && [ -z "$(docker exec vaultwarden printenv SMTP_PASSWORD)" ]'
 docker exec -i vaultwarden sh -s d@example.test 645678 http://localhost:8080 >/dev/null <<EOF
 $REGISTER
 EOF

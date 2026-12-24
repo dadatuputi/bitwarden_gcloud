@@ -47,7 +47,17 @@ pre() {
 			"SIGNUPS_ALLOWED=true" \
 			"SHOW_PASSWORD_HINT=false" \
 			"LOG_LEVEL=warn"
-		fetch_secrets || die "no secrets yet; systemd tries again"
+		if ! fetch_secrets; then
+			[ -d "$SECRETS" ] || die "no secrets yet; systemd tries again"
+			log "using the secrets read earlier this boot"
+		fi
+		# Vaultwarden refuses KEY and KEY_FILE together.
+		for f in "$SECRETS"/*; do
+			[ -f "$f" ] || continue; k=${f##*/}
+			if grep -q "^$k=" "$MOUNT/vaultwarden.env"; then
+				sed -i "/^$k=/d" "$MOUNT/vaultwarden.env"; log "removed $k from vaultwarden.env: Secret Manager has it"
+			fi
+		done
 		if [ -z "$(digest_of vaultwarden)" ]; then
 			sh /var/lib/bwgc/update.sh --bootstrap
 		fi
@@ -70,7 +80,8 @@ start() {
 		--env-file "$MOUNT/$unit.env"
 	case "$unit" in
 	vaultwarden)
-		exec docker run "$@" --env-file "$SECRETS_ENV" --memory 320m --pids-limit 200 \
+		for f in "$SECRETS"/*; do [ ! -f "$f" ] || set -- "$@" -e "${f##*/}_FILE=/run/secrets/${f##*/}"; done
+		exec docker run "$@" -v "$SECRETS:/run/secrets:ro" --memory 320m --pids-limit 200 \
 			-e ROCKET_PORT=8080 -e IP_HEADER=X-Real-IP \
 			-v "$DATA:/data" "$image" ;;
 	bwgc)

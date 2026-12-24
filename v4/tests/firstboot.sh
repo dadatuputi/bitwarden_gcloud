@@ -69,7 +69,7 @@ case "$*" in
 *project/project-id*) echo p ;;
 *secretmanager.googleapis.com*/bwgc-secrets/versions/latest:access*)
 	[ ! -e "$FB/sm-down" ] || exit 22
-	printf '{\n  "name": "x",\n  "payload": {\n    "data": "%s"\n  }\n}\n' "$(printf 'SMTP_PASSWORD=s3 cret\nADMIN_TOKEN=t\n' | base64 | tr -d '\n')" ;;
+	printf '{\n  "name": "x",\n  "payload": {\n    "data": "%s"\n  }\n}\n' "$(printf '# a comment\nSMTP_PASSWORD=s3 cret\nADMIN_TOKEN=t=x' | base64 | tr -d '\n')" ;;
 *metadata*) exit 22 ;;
 *) exit 7 ;;
 esac
@@ -128,15 +128,21 @@ check "both env files exist" '[ -s "$MNT/bwgc.env" ] && [ -s "$MNT/vaultwarden.e
 check "run.sh start bwgc runs the pinned digest" 'host run.sh start bwgc && called "docker run --rm --name bwgc .* $B1\$"'
 check "run.sh start vaultwarden runs the pinned digest" 'host run.sh start vaultwarden && called "docker run --rm --name vaultwarden .* $V1\$"'
 check "pre again (a restart) succeeds" 'host run.sh pre bwgc && host run.sh pre vaultwarden'
-check "pre vaultwarden puts the secrets from Secret Manager in memory only" '[ "$(cat "$BWGC_RUN/bwgc-secrets.env")" = "$(printf "SMTP_PASSWORD=s3 cret\nADMIN_TOKEN=t")" ] && [ "$(/usr/bin/stat -c %a "$BWGC_RUN/bwgc-secrets.env")" = 600 ] && ! grep -rq s3 "$MNT"'
-check "  and vaultwarden starts with them" 'called "docker run --rm --name vaultwarden .*--env-file $BWGC_RUN/bwgc-secrets.env"'
-rm -f "$BWGC_RUN/bwgc-secrets.env"; touch "$FB/sm-down"
-check "with Secret Manager out of reach, vaultwarden does not start" '! host run.sh pre vaultwarden && grep -q "no secrets yet" "$T/out" && [ ! -e "$BWGC_RUN/bwgc-secrets.env" ]'
+S=$BWGC_RUN/bwgc-secrets
+check "pre vaultwarden puts each secret in its own file in memory" '[ "$(cat "$S/SMTP_PASSWORD")" = "s3 cret" ] && [ "$(cat "$S/ADMIN_TOKEN")" = t=x ] && [ "$(ls "$S" | wc -l)" = 2 ] && [ "$(/usr/bin/stat -c %a "$S" "$S/ADMIN_TOKEN" | tr "\n" " ")" = "500 400 " ] && ! grep -rq s3 "$MNT"'
+: > "$FB/calls"
+check "  and vaultwarden reads them as files, with no value on its command line" 'host run.sh start vaultwarden && called "docker run .*-e ADMIN_TOKEN_FILE=/run/secrets/ADMIN_TOKEN -e SMTP_PASSWORD_FILE=/run/secrets/SMTP_PASSWORD -v $S:/run/secrets:ro" && ! grep -q "s3 cret\|t=x" "$FB/calls"'
+echo "SMTP_PASSWORD=old" >> "$MNT/vaultwarden.env"
+check "a secret also in the env file is taken out of it, as Vaultwarden refuses both" 'host run.sh pre vaultwarden && ! grep -q "^SMTP_PASSWORD=" "$MNT/vaultwarden.env"'
+touch "$FB/sm-down"
+check "a restart while Secret Manager is out of reach uses this boot's copy" 'host run.sh pre vaultwarden && grep -q "read earlier this boot" "$T/out" && [ -f "$S/SMTP_PASSWORD" ]'
+rm -rf "$S" "$BWGC_RUN/bwgc-secrets.fails"
+check "with no copy yet, vaultwarden does not start" '! host run.sh pre vaultwarden && grep -q "no secrets yet" "$T/out" && [ ! -e "$S" ]'
 check "  and the next try waits longer" '[ "$(cat "$BWGC_RUN/bwgc-secrets.fails")" = 1 ]'
 rm -f "$FB/sm-down"
-check "  and it starts once Secret Manager answers" 'host run.sh pre vaultwarden && [ -s "$BWGC_RUN/bwgc-secrets.env" ] && [ ! -e "$BWGC_RUN/bwgc-secrets.fails" ]'
-: > "$FB/envfiles"
-check "the mail test sends the code with the vault's mail settings" 'sh -c ". \"$T/lib/lib.sh\"; mail_test 482913" > "$T/out" 2>&1 && grep -qx "sent 482913" "$T/out" && grep -qx "SMTP_PASSWORD=s3 cret" "$FB/envfile" && ! grep -q ADMIN_TOKEN "$FB/envfile"'
+check "  and it starts once Secret Manager answers" 'host run.sh pre vaultwarden && [ -f "$S/SMTP_PASSWORD" ] && [ ! -e "$BWGC_RUN/bwgc-secrets.fails" ]'
+: > "$FB/calls"
+check "the mail test sends the code with the vault's mail settings" 'sh -c ". \"$T/lib/lib.sh\"; mail_test 482913" > "$T/out" 2>&1 && grep -qx "sent 482913" "$T/out" && grep -qx "SMTP_PASSWORD_FILE=/run/secrets/SMTP_PASSWORD" "$FB/envfile" && called "$S/SMTP_PASSWORD:/run/secrets/SMTP_PASSWORD:ro" && ! grep -q "ADMIN\|s3 cret" "$FB/envfile"'
 
 check "update.sh with nothing new succeeds" 'run_ update.sh'
 check "it stamps last-update-ok" '[ -n "$(st last-update-ok)" ]'
@@ -144,7 +150,7 @@ check "backup.sh succeeds on the first day" 'run_ backup.sh'
 check "it stamps last-backup-ok" '[ -n "$(st last-backup-ok)" ] && [ -s "$MNT/backups/bwgc-20261224.tar.gz" ]'
 check "it leaves no snapshot behind" '! ls "$MNT/data"/db_*.sqlite3 >/dev/null 2>&1'
 check "check.sh succeeds on a new disk" 'run_ check.sh && grep -q "all checks passed" "$T/out" && ! called "/fw:ro"'
-check "  with the mail password from Secret Manager and no other secret" 'grep -qx "SMTP_PASSWORD=s3 cret" "$FB/envfile" && ! grep -q ADMIN_TOKEN "$FB/envfile"'
+check "  with the mail password from Secret Manager as a file, and no other secret" 'grep -qx "SMTP_PASSWORD_FILE=/run/secrets/SMTP_PASSWORD" "$FB/envfile" && called "/run/secrets/SMTP_PASSWORD:ro" && ! grep -q "ADMIN\|s3 cret" "$FB/envfile"'
 printf '# countries: cn\n1.0.0.0/24\n' > "$MNT/state/firewall-ranges"
 check "  and it hands the check the country block's ranges when there is one" 'run_ check.sh && called "$MNT/state/firewall-ranges:/fw:ro"'
 rm -f "$MNT/state/firewall-ranges"

@@ -121,10 +121,16 @@ case "$1 $2 $3" in
 	printf '%s\n%s\n' "$(arg --target-service-accounts "$@")" "$(arg --source-ranges "$@")" > "$G/fw/$4" ;;
 "compute firewall-rules delete") rm -f "$G/fw/$4" "$G/fw/$4.head" ;;
 "compute firewall-rules list")
-	case "$(arg --format "$@")" in
-	*targetServiceAccounts*) for f in "$G"/fw/*; do case "$f" in *.head|*'*') ;; *) sed -n 1p "$f" ;; esac; done ;;
-	*) for f in "$G"/fw/*; do case "$f" in *.head|*'*') ;; *) basename "$f" ;; esac; done ;;
-	esac ;;
+	re=$(arg --filter "$@"); re=${re#name~}
+	for f in "$G"/fw/*; do
+		case "$f" in *.head|*'*') continue ;; esac
+		basename "$f" | grep -q -- "$re" || continue
+		case "$(arg --format "$@")" in
+		*targetServiceAccounts*) sed -n 1p "$f" ;;
+		*sourceRanges*) sed -n 2p "$f" ;;
+		*) basename "$f" ;;
+		esac
+	done ;;
 "services list "*) echo secretmanager.googleapis.com ;;
 "secrets describe "*) [ -d "$G/sec/$3" ] ;;
 "secrets create "*) mkdir -p "$G/sec/$3"; cat > "$G/sec/$3/1" ;;
@@ -253,6 +259,15 @@ check "countries with no list shows them" 'run countries --instance v4 $COMMON &
 check "a code that is not two letters changes nothing" '! run countries --instance v4 $COMMON cn,xyz && [ -e "$F/bwgc-block-ru-2" ]'
 # shellcheck disable=SC2086
 check "a country whose list cannot be fetched changes nothing" '! run countries --instance v4 $COMMON cn,zz && grep -q "could not fetch" "$T/out" && [ -e "$F/bwgc-block-ru-2" ]'
+cp "$Z/ru-aggregated.zone" "$T/ru.keep"; awk 'BEGIN { for (i = 0; i < 2500; i++) printf "11.%d.%d.0/24\n", int(i / 256), i % 256 }' >> "$Z/ru-aggregated.zone"
+# shellcheck disable=SC2086
+check "a list that grows by more than half is not used" '! run countries --instance v4 $COMMON "cn ru" && grep -q "grew from 4500 to 7000" "$T/out" && [ ! -e "$F/bwgc-block-ru-3" ]'
+# shellcheck disable=SC2086
+check "  unless asked" 'BWGC_CB_FORCE=1 run countries --instance v4 $COMMON "cn ru" && [ -e "$F/bwgc-block-ru-2" ] && [ "$(sed -n 2p "$F/bwgc-block-ru-2" | tr , "\n" | wc -l)" = 3000 ]'
+cp "$T/ru.keep" "$Z/ru-aggregated.zone"; BWGC_CB_FORCE=1 run countries --instance v4 $COMMON "cn ru" || true
+printf '0.0.0.0/0\n' > "$Z/xx-aggregated.zone"
+# shellcheck disable=SC2086
+check "a list with a range wider than /8 is not used" '! run countries --instance v4 $COMMON xx && grep -q "wider than /8" "$T/out" && [ -e "$F/bwgc-block-ru-1" ]'
 # shellcheck disable=SC2086
 check "the block serves one instance: another one is refused" 'inst v4b RUNNING d2 203.0.113.8 "bwgc" && echo "TAG='"'bwgc'"'" > "$G/i/v4b/settings" && echo other@p.iam.gserviceaccount.com > "$G/i/v4b/sa" && ! run countries --instance v4b $COMMON cn && grep -q "one instance per project" "$T/out" && [ "$(sed -n 1p "$F/bwgc-block-cn-1")" = sa@p.iam.gserviceaccount.com ]'
 # shellcheck disable=SC2086
@@ -285,6 +300,7 @@ check "mail asks for the settings and stops at the right code" 'mail "smtp.examp
 check "  the password goes to Secret Manager, not the instance" 'grep -qx "SMTP_PASSWORD=p w" "$G/sec/bwgc-secrets/2" && ! grep -q "p w" "$G/env-v4"'
 check "  the rest to the vault's settings" '[ "$(sort "$G/env-v4" | tr "\n" " ")" = "ALERT_EMAIL=me@example.com SMTP_FROM=me@example.com SMTP_HOST=smtp.example.com SMTP_PORT=587 SMTP_SECURITY=starttls SMTP_USERNAME=me@example.com " ]'
 check "  and the code went out through the vault" '[ "$(cat "$G/mail-v4")" = 482913 ]'
+check "security off with a login is refused at the prompt" 'mail "smtp.example.com\n25\noff\nme@example.com\nsmtp.example.com\n\n\n\nme@example.com\np w\n\n\n482913\n" && grep -q "would send the login in clear" "$T/out" && grep -q "Mail works" "$T/out"'
 check "a wrong code asks again" 'mail "smtp.example.com\n465\n\n\n\nme@example.com\n111111\n482913\n" && grep -q "not the code" "$T/out" && grep -q "Mail works" "$T/out" && grep -qx SMTP_SECURITY=force_tls "$G/env-v4"'
 check "  with no user name, none is kept" 'grep -qx unset "$G/env-ops-v4" && ! grep -q "^SMTP_PASSWORD=" "$G/sec/bwgc-secrets/$(ls "$G/sec/bwgc-secrets" | grep -v gone | sort -n | tail -1)"'
 : > "$G/mail-fails"

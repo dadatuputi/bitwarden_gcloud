@@ -88,6 +88,9 @@ ROCKET_PORT=80
 WEBSOCKET_ENABLED=true
 EMPTY_ONE=
 INVITATIONS_ALLOWED=
+YUBICO_CLIENT_ID
+YUBICO_SECRET_KEY
+SHOW_PASSWORD_HINT=false
 EOF
 printf 'BACKUP=local\nBACKUP_EMAIL_TO=me@example.com\n' > "$T/env.backup"
 printf 'DOMAIN=vault.example.com\nEMAIL=me@example.com\n' > "$T/env.proxy"
@@ -119,9 +122,10 @@ cat > "$T/want.env" <<'EOF'
 SMTP_HOST=smtp.example.com
 SIGNUPS_ALLOWED=false
 DOMAIN=https://vault.example.com
+SHOW_PASSWORD_HINT=false
 ALERT_EMAIL=me@example.com
 EOF
-check "v3 env keeps allow-listed values byte for byte" 'cmp -s "$T/want.env" "$M/vaultwarden.env"'
+check "v3 env keeps allow-listed values byte for byte, and drops names with no value" 'cmp -s "$T/want.env" "$M/vaultwarden.env"'
 check "  and passes its secrets out, byte for byte, for Secret Manager" 'sed -n "s/^SECRETS //p" "$T/convert.out" | base64 -d | cmp -s "$T/want.secrets" -'
 check "  leaving none on the disk" '! grep -rq "pa ss" "$M/vaultwarden.env" "$M/bwgc.env"'
 check "v3 bwgc.env has domain and email" '[ "$(cat "$M/bwgc.env" 2>/dev/null)" = "$(printf "DOMAIN=vault.example.com\nEMAIL=me@example.com")" ]'

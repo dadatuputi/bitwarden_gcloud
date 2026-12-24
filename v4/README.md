@@ -75,7 +75,7 @@ v4/bwgc.sh mail --instance NAME --zone ZONE        # set up mail, prove it with 
 v4/bwgc.sh env --instance NAME --zone ZONE set SIGNUPS_ALLOWED=false
 ```
 
-Passwords, tokens and keys (`*TOKEN*`, `*PASSWORD*`, `*KEY*`, `*SECRET*`) set with `env` go
+Settings ending in `TOKEN`, `PASSWORD`, `KEY` or `SECRET`, and `DATABASE_URL`, set with `env` go
 to one Secret Manager secret that only the vault's service account can read. The host reads
 it into memory at each vault start; it is never written to the disk.
 

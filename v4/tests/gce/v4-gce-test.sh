@@ -376,7 +376,8 @@ echo compute \$(curl -s -o /dev/null -w %{http_code} -H \"Authorization: Bearer 
 	expect "$(field add)" 403 "  or change its secret"
 	expect "$(field compute)" 403 "  and the cloud-platform scope gives it nothing beyond its two grants"
 	if on4 "$I" 'sudo grep -rqs SMTP_PASSWORD /mnt/disks/bwgc /var/lib/bwgc'; then fail "no secret on the disks"; else pass "no secret on the disks"; fi
-	expect "$(on4 "$I" 'sudo stat -c %a /run/bwgc-secrets.env')" 600 "the secrets file in memory is readable by root only"
+	expect "$(on4 "$I" 'sudo stat -c %a:%u /run/bwgc-secrets')" 500:1000 "the secrets in memory are readable by the vault's user only"
+	expect "$(on4 "$I" 'sudo docker inspect vaultwarden --format "{{range .Config.Env}}{{println .}}{{end}}" | grep -c -e "^ADMIN_TOKEN=" -e "^SMTP_PASSWORD="')" 0 "  and docker's container config holds no secret value"
 
 	say "Restore"
 	r=$(printf '%s\n' "$REGISTER" | on4 "$I" "sudo docker exec -i vaultwarden sh -s $E2 623456 http://localhost:8080")
@@ -440,9 +441,11 @@ EOF
 
 	say "Country block in VPC firewall rules"
 	here=$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^loc=//p')
-	if try "bwgc.sh countries blocks this machine's country (${here:-unknown})" B countries --instance "$I" "${here:-XX}"; then
+	if try "bwgc.sh countries blocks this machine's country (${here:-unknown}) and CN, a long list" B countries --instance "$I" "${here:-XX},cn"; then
 		cc=$(printf '%s' "$here" | tr A-Z a-z)
 		expect_in "$(g compute firewall-rules list --filter="name~^$P-block-$cc-" --format='value(name)')" "$P-block-$cc-1" "  as deny rules named for the country"
+		n=$(g compute firewall-rules list --filter="name~^$P-block-cn-" --format='value(sourceRanges.list())' | tr ',;' '\n\n' | grep -c . || true)
+		if [ "$n" -gt 4000 ]; then pass "  CN's $n ranges, over several rules"; else fail "  CN's ranges, over several rules" "got $n"; fi
 		try "HTTPS from a blocked country gets no answer" wait_for "HTTPS from here to be dropped" 180 blocked4 "$IP" || true
 		expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "port 80 still answers, for Let's Encrypt"
 		expect_in "$(on4 "$I" 'sudo head -1 /mnt/disks/bwgc/state/firewall-ranges')" "# countries: $cc" "the instance records the ranges"
@@ -516,7 +519,7 @@ migrate() {
 	expect "$(on4 "$M4" 'sudo cat /mnt/disks/bwgc/data/attachments/v4test/marker')" "$ID" "migrated: the attachment is there"
 	expect "$(g secrets versions access latest --secret "$P-secrets" | sed -n 's/^SMTP_PASSWORD=//p')" "$SMTP_PW" "migrated: the awkward password is in Secret Manager byte for byte"
 	expect "$(on4 "$M4" 'sudo grep -c ^SMTP_PASSWORD= /mnt/disks/bwgc/vaultwarden.env')" 0 "  and not on the disk"
-	expect "$(on4 "$M4" 'sudo docker exec vaultwarden printenv SMTP_PASSWORD')" "$SMTP_PW" "migrated: vaultwarden sees the same password"
+	expect "$(on4 "$M4" 'sudo docker exec vaultwarden cat /run/secrets/SMTP_PASSWORD')" "$SMTP_PW" "migrated: vaultwarden reads the same password from its file"
 	expect "$(on4 "$M4" 'sudo grep ^DOMAIN= /mnt/disks/bwgc/bwgc.env')" "DOMAIN=$DOMAIN" "migrated: the domain carried over"
 
 	say "Rollback to v3"

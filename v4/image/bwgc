@@ -140,6 +140,7 @@ mail() { # mail <subject> <body>
 		url="smtp://$SMTP_HOST:${SMTP_PORT:-25}"; tls= ;;
 	*) url="smtp://$SMTP_HOST:${SMTP_PORT:-587}"; tls=--ssl-reqd ;;
 	esac
+	[ -z "${SMTP_PASSWORD_FILE:-}" ] || SMTP_PASSWORD=$(cat "$SMTP_PASSWORD_FILE")
 	from=${SMTP_FROM:-$ALERT_EMAIL}
 	msg=$(mktemp)
 	{
