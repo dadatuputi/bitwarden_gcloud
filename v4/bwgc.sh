@@ -245,6 +245,42 @@ ensure_firewall() {
 	fi
 }
 
+# Google's firewall drops HTTPS from COUNTRIES before it reaches the instance, so
+# scanners there get no reply and cause no billed outbound traffic. Port 80
+# stays open for Let's Encrypt; Caddy's own rule turns everything else away.
+CB_URL=https://www.ipdeny.com/ipblocks/data/aggregated
+country_firewall() { # country_firewall <instance>
+	load_settings "$1"
+	want=$(vm "$1" "sudo sed -n 's/^COUNTRIES=//p' $MOUNT/bwgc.env" | tail -1 \
+		| tr 'A-Z,\t\r' 'a-z   ' | tr -s ' ' | sed 's/^ //; s/ $//')
+	tmp=$(mktemp -d); keep=' '; : > "$tmp/all"
+	for c in $want; do
+		case "$c" in [a-z][a-z]) ;; *) rm -rf "$tmp"; die "not a two-letter country code: $c" ;; esac
+		curl -fsS --max-time 60 "$CB_URL/$c-aggregated.zone" | tr -d '\r' | grep -E '^[0-9.]+/[0-9]+$' > "$tmp/$c" || true
+		[ -s "$tmp/$c" ] || { rm -rf "$tmp"; die "could not fetch the address ranges for $c from $CB_URL"; }
+		split -l 4000 "$tmp/$c" "$tmp/$c.part."
+		n=0
+		for part in "$tmp/$c.part."*; do
+			n=$((n + 1)); r=$TAG-block-$c-$n; keep="$keep$r "
+			ranges=$(paste -sd, "$part")
+			if gc compute firewall-rules describe "$r" >/dev/null 2>&1; then
+				gc compute firewall-rules update "$r" --source-ranges "$ranges" >/dev/null
+			else
+				gc compute firewall-rules create "$r" --direction INGRESS --action deny --rules tcp:443 \
+					--priority 900 --source-ranges "$ranges" --target-tags "$TAG" >/dev/null
+			fi
+		done
+		cat "$tmp/$c" >> "$tmp/all"
+		echo "firewall blocks HTTPS from $c: $(wc -l < "$tmp/$c" | tr -d ' ') ranges in $n rule(s)"
+	done
+	for r in $(gc compute firewall-rules list --filter="name~^$TAG-block-" --format='value(name)'); do
+		case "$keep" in *" $r "*) ;; *) gc compute firewall-rules delete "$r" >/dev/null; echo "deleted firewall rule $r" ;; esac
+	done
+	{ echo "# countries: $want"; sort "$tmp/all"; } \
+		| vm "$1" "sudo sh -c 'umask 077; cat > $MOUNT/state/firewall-ranges.new && mv $MOUNT/state/firewall-ranges.new $MOUNT/state/firewall-ranges'"
+	rm -rf "$tmp"
+}
+
 ensure_address() { # ensure_address <name> -> sets ADDRESS
 	ADDRESS=
 	[ "$STATIC_IP" -eq 1 ] || return 0
@@ -487,6 +523,7 @@ email=$(printf "%s\n" "$proxy_env" | sed -n "s/^EMAIL=//p")
 printf "DOMAIN=%s\nEMAIL=%s\n" "$domain" "$email" > $M/bwgc.env.tmp
 countries=$(docker inspect countryblock --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^COUNTRIES=//p")
 [ -z "$countries" ] || printf "COUNTRIES=%s\n" "$countries" >> $M/bwgc.env.tmp
+[ -z "$countries" ] || echo "COUNTRIES $countries"
 
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p $M/backups
@@ -564,6 +601,7 @@ EOF
 	printf '%s\n' "$out" | grep -E '^(BACKUP|DOMAIN|EMAIL) '
 	DOMAIN=$(printf '%s\n' "$out" | sed -n 's/^DOMAIN //p')
 	EMAIL=$(printf '%s\n' "$out" | sed -n 's/^EMAIL //p')
+	carried=$(printf '%s\n' "$out" | sed -n 's/^COUNTRIES //p')
 	[ -n "$DOMAIN" ] || die "could not read the domain from $INSTANCE"
 	bk=$(printf '%s\n' "$out" | sed -n 's/^BACKUP //p')
 	mkdir -p bwgc-backups
@@ -574,6 +612,9 @@ EOF
 	write_cloud_config
 	replace_instance "$INSTANCE" "$new" 1 "bwgc-replaces=$INSTANCE"
 	rm -f "$CC" "$SETTINGS"
+	if [ -n "$carried" ]; then
+		( country_firewall "$new" ) || echo "WARNING: the firewall country block failed; retry with: $0 env --instance $new --zone $ZONE --bwgc set COUNTRIES=..." >&2
+	fi
 	cat <<EOF
 
 $new runs v4 on $DISK_NAME. $INSTANCE is stopped and keeps its boot disk.
@@ -732,6 +773,9 @@ cmd_env() {
 	# Values travel base64-encoded, so no quoting reaches the remote shell.
 	b64=$(for a in "$@"; do printf '%s\n' "$a"; done | base64 | tr -d '\n')
 	printf 'TARGET=%s\nOP=%s\nARGS=%s\n%s' "$ENV_TARGET" "$op" "$b64" "$ENV_EDIT" | vm "$INSTANCE" 'sudo sh -s'
+	if [ "$ENV_TARGET" = bwgc ] && [ "$op" != show ]; then
+		for a in "$@"; do case "$a" in COUNTRIES|COUNTRIES=*) country_firewall "$INSTANCE"; break ;; esac; done
+	fi
 }
 
 cmd_print() {

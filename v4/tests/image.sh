@@ -99,6 +99,13 @@ out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=13
 check "check reports all good on a healthy host" '[ "$out" = "bwgc check: all good" ]'
 out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=117 -e UPDATE_STRATEGY= "$IMG" bwgc check 2>&1 || true)
 check "check flags an old COS and updates off" 'printf "%s" "$out" | grep -q "out of support" && printf "%s" "$out" | grep -q "automatic updates are off"'
+ok_env="-e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e LAST_UPDATE_OK=$(date -u +%s) -e LAST_BACKUP_OK=$(date -u +%s) -e COUNTRIES=CN,au -e LAST_COUNTRYBLOCK_OK=$(date -u +%s)"
+fwcheck() { docker run --rm $hard --network none $ok_env "$@" "$IMG" bwgc check 2>&1 || true; }
+# shellcheck disable=SC2086
+check "check is quiet when the firewall blocks the same countries" '[ "$(fwcheck -e "FIREWALL_COUNTRIES=cn au" -e FIREWALL_RANGES=1000 -e FIREWALL_MISSING=20)" = "bwgc check: all good" ]'
+check "check flags a firewall that blocks other countries" 'fwcheck -e "FIREWALL_COUNTRIES=cn" -e FIREWALL_RANGES=1000 | grep -q "firewall blocks cn, not cn au"'
+check "check flags a firewall with no country block" 'fwcheck | grep -q "firewall blocks no countries"'
+check "check flags firewall lists that fell behind" 'fwcheck -e "FIREWALL_COUNTRIES=cn au" -e FIREWALL_RANGES=1000 -e FIREWALL_MISSING=21 | grep -q "21 address ranges"'
 check "verify refuses a tag" '! docker run --rm --network none "$IMG" bwgc verify-bwgc ghcr.io/a/b:1 >/dev/null 2>&1'
 
 # Country block, with lists served from here: "xa" holds the address the test

@@ -109,6 +109,11 @@ check() {
 		else
 			add "the country block for $(countries) is not in place"
 		fi
+		if [ "${FIREWALL_COUNTRIES:-}" != "$(countries)" ]; then
+			add "Google's firewall blocks ${FIREWALL_COUNTRIES:-no countries}, not $(countries): run 'bwgc.sh env --bwgc set COUNTRIES=...' again"
+		elif [ "${FIREWALL_MISSING:-0}" -gt $(( ${FIREWALL_RANGES:-0} / 50 )) ]; then
+			add "$FIREWALL_MISSING address ranges of $(countries) are not in Google's firewall yet: run 'bwgc.sh env --bwgc set COUNTRIES=...' again"
+		fi
 	fi
 
 	if [ -n "${BACKUP_BYTES:-}" ] && [ -n "${BACKUP_BUCKET:-}" ]; then

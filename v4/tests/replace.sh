@@ -92,7 +92,8 @@ case "$1 $2 $3" in
 		case "$in" in
 		*V3CONVERT_MARK*|*ALREADY_CONVERTED*)
 			failing convert && { echo "tar: write error"; exit 1; }
-			printf 'BACKUP /mnt/disks/bwgc/backups/v3-before-v4-x.tar.gz\nDOMAIN vault.example.com\nEMAIL me@example.com\nCONVERTED\n' ;;
+			printf 'BACKUP /mnt/disks/bwgc/backups/v3-before-v4-x.tar.gz\nDOMAIN vault.example.com\nEMAIL me@example.com\n'
+			[ ! -s "$G/v3-countries" ] || echo "COUNTRIES $(cat "$G/v3-countries")"; echo CONVERTED ;;
 		esac ;;
 	*"systemctl is-active vaultwarden bwgc"*)
 		failing "health $n" && : > "$G/unhealthy-$n"
@@ -100,16 +101,35 @@ case "$1 $2 $3" in
 	*"healthy vaultwarden && healthy bwgc"*|*"curl -sf -o /dev/null http://localhost:80/alive"*)
 		[ -n "$disk" ] && [ ! -e "$G/unhealthy-$n" ] ;;
 	*"compose.sh up"*) echo "$n" >> "$G/compose-up" ;;
+	*"s/^COUNTRIES=//p"*) cat "$G/countries" 2>/dev/null || true ;;
+	*firewall-ranges*) cat > "$I/$n/firewall-ranges" ;;
 	*bwgc.digest*) echo "ghcr.io/x/y@sha256:1111111111111111111111111111111111111111111111111111111111111111" ;;
 	"sudo cat "*) echo archive ;;
 	*) echo "fake gcloud: unknown command for $n: $c" >&2; exit 1 ;;
 	esac ;;
-"iam service-accounts describe"|"storage buckets describe"|"compute firewall-rules describe") exit 0 ;;
+"compute firewall-rules describe") case "$4" in *-block-*) [ -e "$G/fw/$4" ] ;; esac ;;
+"compute firewall-rules create")
+	mkdir -p "$G/fw"
+	printf '%s %s %s %s\n' "$(arg --action "$@")" "$(arg --rules "$@")" "$(arg --priority "$@")" "$(arg --target-tags "$@")" > "$G/fw/$4"
+	arg --source-ranges "$@" | tr , '\n' >> "$G/fw/$4" ;;
+"compute firewall-rules update") head -1 "$G/fw/$4" > "$G/fw.x"; arg --source-ranges "$@" | tr , '\n' >> "$G/fw.x"; mv "$G/fw.x" "$G/fw/$4" ;;
+"compute firewall-rules list") ls "$G/fw" 2>/dev/null || true ;;
+"compute firewall-rules delete") rm -f "$G/fw/$4" ;;
+"iam service-accounts describe"|"storage buckets describe") exit 0 ;;
 "storage buckets add-iam-policy-binding") exit 0 ;;
 *) echo "fake gcloud: unhandled: $*" >&2; exit 1 ;;
 esac
 EOF
 chmod +x "$T/bin/gcloud"
+cat > "$T/bin/curl" <<'EOF'
+#!/bin/sh
+for u; do :; done
+c=${u##*/}; c=${c%%-*}
+n=$(cat "$G/zone-$c" 2>/dev/null || echo 0)
+[ "$n" -gt 0 ] || exit 22
+i=0; while [ "$i" -lt "$n" ]; do echo "10.$((i / 256)).$((i % 256)).0/24"; i=$((i + 1)); done
+EOF
+chmod +x "$T/bin/curl"
 export PATH="$T/bin:$PATH" BWGC_WAIT_SLEEP=0 BWGC_WAIT_TRIES=3
 
 # The fake knows the conversion script by this marker.
@@ -196,6 +216,40 @@ check "upgrade-os failing to create exits non-zero and v4 serves again" '! FAIL_
 rm -f "$G/failed"
 # shellcheck disable=SC2086
 check "upgrade-os succeeds" 'run upgrade-os --instance v4 --name v4b $COMMON && serves v4b && quiet v4'
+
+# --- country block in Google's firewall ---------------------------------------------------
+world fw
+inst v4 RUNNING v3data 203.0.113.7 "bwgc"; echo "TAG='bwgc'" > "$G/i/v4/settings"
+echo 9000 > "$G/zone-cn"; echo 10 > "$G/zone-au"
+echo "CN, au" > "$G/countries"
+rule() { sed -n 1p "$G/fw/$1" 2>/dev/null; }
+size() { echo $(( $(wc -l < "$G/fw/$1") - 1 )); }
+rules() { ls "$G/fw" 2>/dev/null | tr '\n' ' '; }
+# shellcheck disable=SC2086
+check "env --bwgc set COUNTRIES writes deny rules" 'run env --instance v4 --bwgc $COMMON set COUNTRIES=CN,au && [ "$(rules)" = "bwgc-block-au-1 bwgc-block-cn-1 bwgc-block-cn-2 bwgc-block-cn-3 " ]'
+check "  that deny HTTPS only, ahead of the allow rule, on the vault's tag" '[ "$(rule bwgc-block-cn-1)" = "deny tcp:443 900 bwgc" ]'
+check "  at most 4000 ranges a rule, every range once" '[ "$(size bwgc-block-cn-1)" = 4000 ] && [ "$(size bwgc-block-cn-3)" = 1000 ] && [ "$(cat "$G"/fw/bwgc-block-cn-* | grep -c /)" = 9000 ]'
+check "  and tells the instance what it blocks" '[ "$(head -1 "$G/i/v4/firewall-ranges")" = "# countries: cn au" ] && [ "$(grep -c / "$G/i/v4/firewall-ranges")" = 9010 ]'
+echo 3000 > "$G/zone-cn"; echo cn > "$G/countries"
+# shellcheck disable=SC2086
+check "fewer ranges and countries remove the rules no longer needed" 'run env --instance v4 --bwgc $COMMON set COUNTRIES=cn && [ "$(rules)" = "bwgc-block-cn-1 " ] && [ "$(size bwgc-block-cn-1)" = 3000 ]'
+: > "$G/countries"
+# shellcheck disable=SC2086
+check "unset COUNTRIES removes them all" 'run env --instance v4 --bwgc $COMMON unset COUNTRIES && [ -z "$(rules)" ] && [ "$(cat "$G/i/v4/firewall-ranges")" = "# countries: " ]'
+echo xx > "$G/countries"
+# shellcheck disable=SC2086
+check "a country with no list fails and changes no rule" '! run env --instance v4 --bwgc $COMMON set COUNTRIES=xx && [ -z "$(rules)" ] && grep -q "could not fetch" "$T/out"'
+# shellcheck disable=SC2086
+check "env on Vaultwarden leaves the firewall alone" 'run env --instance v4 $COMMON set COUNTRIES=cn && [ -z "$(rules)" ]'
+
+world fwmig
+echo 20 > "$G/zone-cn"; echo cn > "$G/v3-countries"; echo cn > "$G/countries"
+# shellcheck disable=SC2086
+check "migrate carries the country block into the firewall" 'run migrate --instance v3 --name v4 $COMMON && [ "$(size bwgc-block-cn-1)" = 20 ] && serves v4'
+world fwmigbad
+echo cn > "$G/v3-countries"; echo cn > "$G/countries"
+# shellcheck disable=SC2086
+check "  and a failed firewall step still finishes the migration with a warning" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && grep -q "WARNING: the firewall country block failed" "$T/out"'
 
 echo
 echo "$pass passed, $fail failed"
