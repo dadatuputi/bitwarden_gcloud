@@ -19,10 +19,14 @@ gcloud iam service-accounts create v4-gce-inst --display-name "v4 Google Cloud t
 sleep 30   # new accounts take a moment to appear in IAM
 SA=v4-gce-ci@$P.iam.gserviceaccount.com
 for r in compute.instanceAdmin.v1 compute.networkAdmin compute.securityAdmin compute.osAdminLogin \
-  iap.tunnelResourceAccessor iam.securityReviewer monitoring.editor serviceusage.serviceUsageViewer; do
+  iam.securityReviewer monitoring.uptimeCheckConfigEditor monitoring.alertPolicyEditor \
+  monitoring.notificationChannelEditor serviceusage.serviceUsageViewer; do
   gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role "roles/$r" \
     --condition None --format none
 done
+# IAP tunnels to port 22 only.
+gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role roles/iap.tunnelResourceAccessor \
+  --condition "title=ssh only,expression=destination.port == 22" --format none
 # Buckets and objects: only those named bwgctest-v4-*.
 cat > "${TMPDIR:-/tmp}/bwgctest-v4-buckets.yaml" <<'EOF'
 title: bwgctest-v4 buckets only
@@ -53,10 +57,12 @@ Why each role: instances, disks and images (`compute.instanceAdmin.v1`); the
 static address and the network's firewall policy order (`compute.networkAdmin`);
 firewall rules and the country policy (`compute.securityAdmin`); ssh to the
 instances over IAP with OS Login (`compute.osAdminLogin`,
-`iap.tunnelResourceAccessor`); reading the project's IAM to check the instance
+`iap.tunnelResourceAccessor`, port 22 only); reading the project's IAM to check the instance
 account has no project roles (`iam.securityReviewer`); the backup bucket
 (`storage.admin`, limited by an IAM condition to buckets named `bwgctest-v4-*`
-and their objects); the uptime check (`monitoring.editor`); seeing which APIs
+and their objects); the uptime check, its alert policy and mail channel
+(`monitoring.uptimeCheckConfigEditor`, `monitoring.alertPolicyEditor`,
+`monitoring.notificationChannelEditor`); seeing which APIs
 are on (`serviceusage.serviceUsageViewer`). Every role is on `bwgc-e2e` only.
 
 CI cannot create, delete or change service accounts, or act as any account but
