@@ -1,6 +1,6 @@
 #!/bin/sh
 # End-to-end test of v4 on real Google Cloud, run from a Mac (or any machine
-# with gcloud and gh). Uses macOS's own /bin/sh, curl and ssh.
+# with gcloud and gh), or from GitHub Actions (CI.md). Uses only sh, curl and ssh.
 #
 #   v4/tests/gce/v4-gce-test.sh --project bwgc-e2e --zone us-east1-b --account YOU@example.com
 #
@@ -11,9 +11,10 @@
 #   --keep            leave everything up; clean later with --cleanup-only
 #   --acme NAME --acme-email ADDR
 #                     fresh install serves NAME with a Let's Encrypt staging
-#                     certificate. Once the script prints the address, point an
-#                     A record for NAME at it (TTL 60); it waits 20 minutes
-#                     for the record and then for the certificate.
+#                     certificate. With CF_DNS_TOKEN and CF_ZONE_ID set, the
+#                     script creates the A record and always deletes it;
+#                     otherwise point one at the address it prints (TTL 60).
+#                     It waits 20 minutes for the record, then the certificate.
 #   --cleanup-only ID delete what the run with that id created
 #
 # Every resource is named bwgctest-v4-<id>... and labelled bwgctest=<id>, and
@@ -85,8 +86,21 @@ del() { # del <what> <name> <gcloud args...>
 	echo "deleting $what $name"
 	g "$@" >/dev/null 2>&1 || echo "  could not delete $what $name" >&2
 }
+cf() { curl -sf -H "Authorization: Bearer $CF_DNS_TOKEN" -H "Content-Type: application/json" "$@"; }
+CFAPI=https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID:-}/dns_records
+dns_del() { # every A record named $ACME
+	[ -n "$ACME" ] && [ -n "${CF_DNS_TOKEN:-}" ] && [ -n "${CF_ZONE_ID:-}" ] || return 0
+	for r in $(cf "$CFAPI?type=A&name=$ACME" | sed 's/"id":"\([0-9a-f]*\)"/\n\1\n/g' | grep -x '[0-9a-f]\{32\}'); do
+		if cf -X DELETE "$CFAPI/$r" >/dev/null; then echo "deleted DNS record $ACME"; else DNSLEFT="DNS record $ACME"; fi
+	done
+}
+dns_set() { # dns_set <ip>
+	dns_del
+	cf -X POST "$CFAPI" -d "{\"type\":\"A\",\"name\":\"$ACME\",\"content\":\"$1\",\"ttl\":60,\"proxied\":false}" >/dev/null
+}
 cleanup() {
 	say "Cleaning up $P"
+	dns_del
 	for i in $(g compute instances list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
 		del instance "$i" compute instances delete "$i" --zone "$ZONE"
 	done
@@ -129,10 +143,12 @@ cleanup() {
 		g compute disks list --filter="name~^$P" --format='value(name)' 2>/dev/null
 		g compute addresses list --filter="name~^$P" --format='value(name)' 2>/dev/null
 		g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null
+		echo "${DNSLEFT:-}"
 	)
-	if [ -n "$left" ]; then echo "LEFT BEHIND: $left" >&2; else echo "nothing left behind"; fi
+	left=$(printf '%s\n' "$left" | grep . || true)
+	if [ -n "$left" ]; then echo "LEFT BEHIND: $left" >&2; FAILED=$((FAILED + 1)); else echo "nothing left behind"; fi
 }
-if [ -n "$CLEAN_ID" ]; then cleanup; exit 0; fi
+if [ -n "$CLEAN_ID" ]; then cleanup; [ "$FAILED" -eq 0 ]; exit; fi
 CH0=$(g beta monitoring channels list --filter='displayName="bwgc alerts"' --format='value(name)' 2>/dev/null | tr '\n' ' ' || true)
 ORDER0=$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)' 2>/dev/null || true)
 
@@ -265,7 +281,11 @@ fresh() {
 		--vaultwarden-digest "$VW_OLD" $COMMON
 	IP=$(ip_of "$I")
 	if [ -n "$ACME" ]; then
-		say "Let's Encrypt staging: point an A record for $DOMAIN at $IP now"
+		if [ -n "${CF_DNS_TOKEN:-}" ] && [ -n "${CF_ZONE_ID:-}" ]; then
+			must "A record $DOMAIN -> $IP" dns_set "$IP"
+		else
+			say "Let's Encrypt staging: point an A record for $DOMAIN at $IP now"
+		fi
 		wait_for "$DOMAIN to resolve to $IP" 1200 resolves_to "$DOMAIN" "$IP" || fail "DNS record for $DOMAIN"
 		if wait_for "a staging certificate" 1200 staging_cert "$DOMAIN" "$IP"; then
 			pass "Let's Encrypt staging certificate: $(issuer_of "$DOMAIN" "$IP")"

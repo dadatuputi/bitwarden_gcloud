@@ -8,6 +8,20 @@ on:
   pull_request:
     paths: [ "v4/**", ".github/workflows/v4.yml" ]
   workflow_dispatch:
+    inputs:
+      gce:
+        description: Also run the Google Cloud test in bwgc-e2e (v4 branch only)
+        type: boolean
+        default: false
+      scenario:
+        description: Which Google Cloud scenarios
+        type: choice
+        options: [ both, fresh, migrate ]
+        default: both
+      acme:
+        description: Fresh install gets a Let's Encrypt staging certificate for v4-e2e.north.men
+        type: boolean
+        default: false
   # Weekly rebuild of the newest v4 release on a patched base image.
   schedule:
     - cron: "23 5 * * 2"
@@ -22,6 +36,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.images.outputs.images }}
     permissions:
       contents: read
       id-token: write
@@ -66,6 +82,7 @@ jobs:
       # existing installs follow is touched. A and B are good, BAD does not
       # start, UNSIGNED has no signature. They expire after 24 hours.
       - name: Push and sign test images
+        id: images
         if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')) || github.event_name == 'workflow_dispatch') && github.ref != 'refs/heads/master'
         run: |
           set -eu
@@ -94,7 +111,64 @@ jobs:
             echo "BWGCTEST_EXPIRES=$(date -u -d '+24 hours' +%Y-%m-%dT%H:%MZ)"
           } > /tmp/test-images.env
           m=@@v4; sed "s/^/${m}test@@ /" /tmp/test-images.env
+          echo "images=$(base64 -w0 /tmp/test-images.env)" >> "$GITHUB_OUTPUT"
           { echo '```'; cat /tmp/test-images.env; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # The Google Cloud test, in the bwgc-e2e project only, on dispatch from the
+  # v4 branch. The service account and its identity pool accept nothing else.
+  gce:
+    needs: test
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.gce &&
+      github.ref == 'refs/heads/v4' && vars.V4_GCE_PROVIDER != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:
+      group: v4-gce
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Google Cloud credentials
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          project_id: bwgc-e2e
+          workload_identity_provider: ${{ vars.V4_GCE_PROVIDER }}
+          service_account: ${{ vars.V4_GCE_SA }}
+
+      - name: gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        with:
+          install_components: beta
+
+      - name: Test on Google Cloud
+        env:
+          IMAGES: ${{ needs.test.outputs.images }}
+          SCENARIO: ${{ inputs.scenario }}
+          ACME: ${{ inputs.acme && 'v4-e2e.north.men' || '' }}
+          CF_DNS_TOKEN: ${{ inputs.acme && secrets.CF_DNS_TOKEN || '' }}
+          CF_ZONE_ID: ${{ inputs.acme && vars.CF_ZONE_ID || '' }}
+          SA: ${{ vars.V4_GCE_SA }}
+        run: |
+          set -eu
+          printf '%s' "$IMAGES" | base64 -d > "$RUNNER_TEMP/images.env"
+          set -- --project bwgc-e2e --zone us-east1-b --account "$SA" --images "$RUNNER_TEMP/images.env"
+          [ "$SCENARIO" = both ] || set -- "$@" --only "$SCENARIO"
+          [ -z "$ACME" ] || set -- "$@" --acme "$ACME" --acme-email "e2e@north.men"
+          v4/tests/gce/v4-gce-test.sh "$@"
+
+      - name: Instance logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v4-gce-logs
+          path: v4-gce-logs-*
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Builds, tests, pushes and signs the image installs run. Off until the
   # repository variable V4_PUBLISH is "true". v4/release.env names the image.

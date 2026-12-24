@@ -295,7 +295,8 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 # and mails ALERT_TO when it fails: the outage alert the instance can't send.
 ensure_uptime() { # ensure_uptime <instance>
 	[ -n "$ALERT_TO" ] || { echo "no --alert-email: no outage alert set up"; return 0; }
-	gc services enable monitoring.googleapis.com >/dev/null
+	gc services list --enabled --format='value(config.name)' | grep -qx monitoring.googleapis.com \
+		|| gc services enable monitoring.googleapis.com >/dev/null
 	name="bwgc $1 ($DOMAIN)"
 	id=$(gc monitoring uptime list-configs --filter="displayName=\"$name\"" --format='value(name)' | head -1)
 	if [ -z "$id" ]; then
