@@ -69,7 +69,7 @@ check "first account registered" '[ "$(register first@example.test 612345)" = 20
 docker exec "$P-vw" /vaultwarden backup >/dev/null 2>&1
 snap=$(cd "$T/data" && ls -1 db_*.sqlite3 2>/dev/null | tail -1)
 check "vaultwarden snapshot made" '[ -n "$snap" ]'
-mkdir -p "$T/data/attachments/x" 2>/dev/null || true
+docker exec "$P-vw" mkdir -p /data/attachments/x
 name=$(docker run --rm $hard --network none -v "$T/data:/data:ro" -v "$T/out:/out" -e SNAPSHOT="$snap" "$IMG" bwgc backup)
 check "backup job writes an archive" '[ -f "$T/out/$name" ]'
 check "archive holds the database and the keys" 'tar -tzf "$T/out/$name" | grep -qx db.sqlite3 && tar -tzf "$T/out/$name" | grep -q rsa_key'
