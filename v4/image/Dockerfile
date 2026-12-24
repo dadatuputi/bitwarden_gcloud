@@ -8,7 +8,7 @@ LABEL org.opencontainers.image.source="https://github.com/dadatuputi/bitwarden_g
       org.opencontainers.image.description="bitwarden_gcloud v4: Caddy front end, backup and check jobs, image verifier" \
       org.opencontainers.image.version="$BWGC_VERSION"
 
-RUN apk upgrade --no-cache && apk add --no-cache age tzdata
+RUN apk upgrade --no-cache && apk add --no-cache age tar tzdata
 
 COPY --from=cosign /ko-app/cosign /usr/local/bin/cosign
 COPY Caddyfile /etc/caddy/Caddyfile

@@ -51,6 +51,21 @@ check "https by bare address is refused" '[ "$(c -k -o /dev/null -w "%{http_code
 check "HTTP/3 is off" '[ -s "$T/h" ] && ! grep -qi "^alt-svc:.*h3" "$T/h"'
 check "caddy runs as uid 1000" '[ "$(docker exec "$P-proxy" ps -o user,comm | awk '"'"'$2 == "caddy" {print $1}'"'"')" = 1000 ]'
 
+# Accounts are told apart by their KDF iteration count; prelogin returns
+# 600000 for an address with no account.
+REGISTER='e=$1; it=$2
+t=$(curl -s -X POST http://localhost:8080/identity/accounts/register/send-verification-email -H "Content-Type: application/json" -d "{\"email\":\"$e\",\"name\":\"t\"}")
+curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8080/identity/accounts/register/finish -H "Content-Type: application/json" \
+ -d "{\"email\":\"$e\",\"emailVerificationToken\":\"$t\",\"masterPasswordHash\":\"fixture-not-a-hash-0000000000000000\",\"userSymmetricKey\":\"2.fx|fx|fx\",\"userAsymmetricKeys\":{\"publicKey\":\"fx\",\"encryptedPrivateKey\":\"2.fx|fx|fx\"},\"kdf\":0,\"kdfIterations\":$it}"'
+register() { printf '%s\n' "$REGISTER" | docker exec -i "$P-vw" sh -s "$1" "$2"; }
+prelogin() { docker exec "$P-vw" curl -s -X POST http://localhost:8080/identity/accounts/prelogin -H "Content-Type: application/json" -d "{\"email\":\"$1\"}"; }
+start_vw() {
+	# shellcheck disable=SC2086
+	docker run -d --name "$P-vw" --network "$P" --network-alias vaultwarden $hard \
+		-e ROCKET_PORT=8080 -e IP_HEADER=X-Real-IP -e DOMAIN=https://vault.test -v "$T/data:/data" "$VW" >/dev/null
+	i=0; while [ $i -lt 30 ] && ! docker exec "$P-vw" curl -sf -o /dev/null http://localhost:8080/alive 2>/dev/null; do i=$((i + 1)); sleep 1; done
+}
+check "first account registered" '[ "$(register first@example.test 612345)" = 200 ]'
 docker exec "$P-vw" /vaultwarden backup >/dev/null 2>&1
 snap=$(cd "$T/data" && ls -1 db_*.sqlite3 2>/dev/null | tail -1)
 check "vaultwarden snapshot made" '[ -n "$snap" ]'
@@ -58,6 +73,8 @@ mkdir -p "$T/data/attachments/x" 2>/dev/null || true
 name=$(docker run --rm $hard --network none -v "$T/data:/data:ro" -v "$T/out:/out" -e SNAPSHOT="$snap" "$IMG" bwgc backup)
 check "backup job writes an archive" '[ -f "$T/out/$name" ]'
 check "archive holds the database and the keys" 'tar -tzf "$T/out/$name" | grep -qx db.sqlite3 && tar -tzf "$T/out/$name" | grep -q rsa_key'
+check "the archived database is the snapshot, not the live file" '[ "$(tar -xzOf "$T/out/$name" db.sqlite3 | cksum)" = "$(docker run --rm -v "$T/data:/data:ro" --entrypoint sh "$IMG" -c "cksum < /data/$snap")" ]'
+plain=$name
 
 key=$(docker run --rm --entrypoint age-keygen "$IMG" 2>/dev/null)
 recipient=$(printf '%s\n' "$key" | sed -n 's/^# public key: //p')
@@ -65,6 +82,17 @@ printf '%s\n' "$key" > "$T/key"; chmod 644 "$T/key"
 name=$(docker run --rm $hard --network none -v "$T/data:/data:ro" -v "$T/out:/out" -e SNAPSHOT="$snap" -e BACKUP_AGE_RECIPIENT="$recipient" "$IMG" bwgc backup)
 check "encrypted backup is named .age" 'case "$name" in *.tar.gz.age) true ;; *) false ;; esac'
 check "encrypted backup decrypts to the archive" 'docker run --rm --network none -v "$T/out:/out:ro" -v "$T/key:/key:ro" --entrypoint age "$IMG" -d -i /key "/out/$name" | tar -tz | grep -qx db.sqlite3'
+
+# Restore the plain archive the way bwgc.sh restore does, onto a vault that
+# gained a second account after the backup.
+check "second account registered after the backup" '[ "$(register second@example.test 623456)" = 200 ]'
+docker rm -f "$P-vw" >/dev/null
+docker run --rm --user 0 -v "$T:/t" --entrypoint sh "$IMG" -c \
+	"mv /t/data /t/data.before && mkdir /t/data && tar -xzf /t/out/$plain -C /t/data && rm -f /t/data/db.sqlite3-wal /t/data/db.sqlite3-shm && chown -R 1000:1000 /t/data"
+start_vw
+check "restored: the first account is back" 'prelogin first@example.test | grep -q 612345'
+check "restored: the second account is gone" '! prelogin second@example.test | grep -q 623456'
+check "restored: the attachment folder is back" '[ "$(docker run --rm -v "$T/data:/d:ro" --entrypoint sh "$IMG" -c "test -d /d/attachments/x && echo y")" = y ]'
 
 out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled \
 	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
