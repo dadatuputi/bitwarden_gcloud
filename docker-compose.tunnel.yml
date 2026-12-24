@@ -63,6 +63,7 @@ services:
     pull_policy: daily
     restart: ${BWGC_RESTART_POLICY:-always}
     container_name: cloudflared
+    security_opt: [no-new-privileges:true]
     mem_limit: 96m
     pids_limit: 50
     logging:
