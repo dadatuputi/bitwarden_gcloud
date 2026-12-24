@@ -399,7 +399,9 @@ recover() {
 		vm_old "$OLD" 'sudo sh /var/lib/bwgc/compose.sh pull -q && sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1
 	fi
 	echo "bwgc.sh: $OLD serves the vault again." >&2
-	[ "$NEW_MADE" -eq 0 ] || echo "bwgc.sh: $NEW is stopped and has no data disk; look at it, then delete it." >&2
+	if [ "$NEW_MADE" -eq 1 ] && gc compute instances describe "$NEW" --zone "$ZONE" >/dev/null 2>&1; then
+		echo "bwgc.sh: $NEW is stopped and has no data disk; look at it, then delete it." >&2
+	fi
 }
 on_exit() {
 	st=$1

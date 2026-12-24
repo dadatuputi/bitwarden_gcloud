@@ -152,6 +152,11 @@ for step in "stop v3" "detach-disk v3" "delete-access-config v3" "create v4" "he
 	check "  and v3 serves again with its disk and address" 'serves v3 && grep -q "v3 serves the vault again" "$T/out"'
 	check "  and v4 is left stopped with nothing" 'quiet v4'
 	check "  and it does not claim success" '! grep -q "runs v4 on" "$T/out"'
+	if [ -d "$G/i/v4" ]; then
+		check "  and it says v4 is left to look at" 'grep -q "v4 is stopped and has no data disk" "$T/out"'
+	else
+		check "  and it does not mention a v4 that was never created" '! grep -q "v4 is stopped" "$T/out"'
+	fi
 done
 
 world convert
