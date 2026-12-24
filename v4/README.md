@@ -22,6 +22,9 @@ metadata server. systemd timers on the host:
 COS keeps patching itself (`cos-update-strategy=update_enabled`), so nobody has to pull
 from git to stay patched.
 
+Guides: [install](docs/install.md), [run](docs/operations.md),
+[move from v3](docs/migrate-from-v3.md).
+
 ## Use
 
 From Cloud Shell:
@@ -78,5 +81,7 @@ log file (and an image to sign and maintain), or a custom Caddy build with a rat
 | `lib-cloud-config.sh` | renders the host's cloud-config |
 | `host/` | scripts the host runs, written by cloud-config |
 | `image/` | the bwgc image |
-| `tests/unit.sh`, `tests/image.sh` | offline and container tests (CI: `.github/workflows/v4.yml`) |
+| `release.env` | the published image's name and the workflow allowed to sign it |
+| `docs/` | user guides |
+| `tests/*.sh` | offline and container tests (CI: `.github/workflows/v4.yml`) |
 | `tests/gce/v4-gce-test.sh` | end-to-end test on Google Cloud |

@@ -17,9 +17,8 @@ V4_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 export V4_DIR
 . "$V4_DIR/lib-cloud-config.sh"
 
-# Published defaults. The image name is a placeholder until it is decided.
-BWGC_IMAGE=ghcr.io/dadatuputi/bitwarden_gcloud:4
-BWGC_SIGNER='^https://github\.com/dadatuputi/bitwarden_gcloud/\.github/workflows/v4\.yml@refs/(heads/master|tags/v4\.)'
+. "$V4_DIR/release.env"
+BWGC_IMAGE=$BWGC_REPO:$BWGC_CHANNEL
 VW_IMAGE=ghcr.io/dani-garcia/vaultwarden:latest-alpine
 VW_DELAY_DAYS=3
 VW_INITIAL=

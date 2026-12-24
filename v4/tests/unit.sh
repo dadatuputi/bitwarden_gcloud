@@ -164,5 +164,12 @@ EOF
 chmod +x "$T/bin/curl"
 check "resolve_digest follows the token challenge" '[ "$(PATH="$T/bin:$PATH" resolve_digest ghcr.io/a/b:4)" = ghcr.io/a/b@sha256:1111111111111111111111111111111111111111111111111111111111111111 ]'
 
+"$V4/bwgc.sh" print-cloud-config --domain v.example.com --email internal > "$T/cc-default.yaml"
+( . "$V4/release.env"
+  check "default image comes from release.env" 'grep -qx " *BWGC_IMAGE=.$BWGC_REPO:$BWGC_CHANNEL." "$T/cc-default.yaml"'
+  check "default signer comes from release.env" 'grep -qF "$BWGC_SIGNER" "$T/cc-default.yaml"'
+  echo "$pass $fail" > "$T/sub" )
+read -r pass fail < "$T/sub"
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

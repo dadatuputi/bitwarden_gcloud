@@ -9,6 +9,11 @@
 #                     from the newest successful v4 workflow run with gh
 #   --only fresh|migrate   run one of the two scenarios
 #   --keep            leave everything up; clean later with --cleanup-only
+#   --acme NAME --acme-email ADDR
+#                     fresh install serves NAME with a Let's Encrypt staging
+#                     certificate. Once the script prints the address, point an
+#                     A record for NAME at it (TTL 60); it waits 20 minutes
+#                     for the record and then for the certificate.
 #   --cleanup-only ID delete what the run with that id created
 #
 # Every resource is named bwgctest-v4-<id>... and labelled bwgctest=<id>, and
@@ -26,7 +31,7 @@ V4=$ROOT/v4
 REPO=dadatuputi/bitwarden_gcloud
 BRANCH=claude/project-thread-i6xzrc
 VW_OLD=ghcr.io/dani-garcia/vaultwarden@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191
-PROJECT='' ZONE='' ACCOUNT='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID=''
+PROJECT='' ZONE='' ACCOUNT='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL=''
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -36,6 +41,8 @@ while [ $# -gt 0 ]; do
 	--images) IMAGES=$2; shift 2 ;;
 	--only) ONLY=$2; shift 2 ;;
 	--keep) KEEP=1; shift ;;
+	--acme) ACME=$2; shift 2 ;;
+	--acme-email) ACME_EMAIL=$2; shift 2 ;;
 	--cleanup-only) CLEAN_ID=$2; shift 2 ;;
 	-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -44,6 +51,7 @@ done
 [ -n "$PROJECT" ] && [ -n "$ZONE" ] && [ -n "$ACCOUNT" ] || { echo "--project, --zone and --account are required" >&2; exit 2; }
 [ "$PROJECT" = bwgc-e2e ] || { echo "this test runs only in the bwgc-e2e project" >&2; exit 2; }
 case "$ZONE" in us-central1-*) echo "pick a zone outside us-central1; the production vault lives there" >&2; exit 2 ;; esac
+[ -z "$ACME" ] || [ -n "$ACME_EMAIL" ] || { echo "--acme needs --acme-email" >&2; exit 2; }
 case "$ONLY" in ""|fresh|migrate) ;; *) echo "--only takes fresh or migrate" >&2; exit 2 ;; esac
 REGION=${ZONE%-*}
 
@@ -219,15 +227,30 @@ pass "test images $TAGBASE (expire $EXPIRES)"
 COMMON="--tag $P --service-account $SA_EMAIL --bucket $BUCKET --bucket-retention-days 0 --labels bwgctest=$ID
  --image $TAGBASE:a-24h --image-digest $A --signer $SIGNER --vaultwarden-delay-days 0"
 DOMAIN=vault-$ID.e2e.invalid
+STAGING=https://acme-staging-v02.api.letsencrypt.org/directory
+resolves_to() { [ "$(dig +short A "$1" @1.1.1.1 | tail -1)" = "$2" ]; }
+issuer_of() { openssl s_client -connect "$2:443" -servername "$1" </dev/null 2>/dev/null | openssl x509 -noout -issuer 2>/dev/null; }
+staging_cert() { issuer_of "$1" "$2" | grep -q STAGING; }
 
 # =================================================================================
 fresh() {
 	I=$P-fresh
 	say "Fresh install: $I"
+	tls="--email internal"
+	if [ -n "$ACME" ]; then DOMAIN=$ACME; tls="--email $ACME_EMAIL --acme-ca $STAGING"; fi
 	# shellcheck disable=SC2086
-	must "bwgc.sh install" B install --name "$I" --disk-name "$I-data" --domain "$DOMAIN" --email internal \
+	must "bwgc.sh install" B install --name "$I" --disk-name "$I-data" --domain "$DOMAIN" $tls \
 		--vaultwarden-digest "$VW_OLD" $COMMON
 	IP=$(ip_of "$I")
+	if [ -n "$ACME" ]; then
+		say "Let's Encrypt staging: point an A record for $DOMAIN at $IP now"
+		wait_for "$DOMAIN to resolve to $IP" 1200 resolves_to "$DOMAIN" "$IP" || fail "DNS record for $DOMAIN"
+		if wait_for "a staging certificate" 1200 staging_cert "$DOMAIN" "$IP"; then
+			pass "Let's Encrypt staging certificate: $(issuer_of "$DOMAIN" "$IP")"
+		else
+			fail "Let's Encrypt staging certificate (got: $(issuer_of "$DOMAIN" "$IP"))"
+		fi
+	fi
 
 	say "Host and containers"
 	cat > "$WORK/probe" <<'EOF'
@@ -367,7 +390,7 @@ EOF
 
 # =================================================================================
 migrate() {
-	V3=$P-v3 M4=$P-mig D3=$P-v3data
+	V3=$P-v3 M4=$P-mig D3=$P-v3data DOMAIN=vault-$ID.e2e.invalid
 	say "v3 install: $V3"
 	family=$(g compute images list --project cos-cloud --filter='family~^cos-[0-9]+-lts$' --format='value(family)' | sort -t- -k2 -n | tail -1)
 	myip=$(curl -s --max-time 10 https://checkip.amazonaws.com | tr -d '\n')

@@ -145,8 +145,9 @@ mail_alert() {
 		printf 'user = "%s"\n' "$(printf '%s:%s' "$SMTP_USERNAME" "${SMTP_PASSWORD:-}" | sed 's/[\\"]/\\&/g')" > "$cfg"
 		set -- "$@" --config "$cfg"
 	fi
-	curl "$@" "$url"
+	rc=0; curl "$@" "$url" || rc=$?
 	rm -f "$msg" ${cfg:+"$cfg"}
+	return "$rc"
 }
 
 CB_V4=${COUNTRYBLOCK_V4_URL:-https://www.ipdeny.com/ipblocks/data/aggregated}

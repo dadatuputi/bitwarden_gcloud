@@ -115,7 +115,7 @@ export PATH="$T/bin:$PATH" BWGC_WAIT_SLEEP=0 BWGC_WAIT_TRIES=3
 # The fake knows the conversion script by this marker.
 grep -q '^echo CONVERTED$' "$V4/bwgc.sh" || { echo "bwgc.sh no longer ends its conversion with CONVERTED" >&2; exit 1; }
 sed 's/^echo CONVERTED$/echo CONVERTED # V3CONVERT_MARK/' "$V4/bwgc.sh" > "$T/bwgc.sh"
-cp "$V4/lib-cloud-config.sh" "$T/"; cp -r "$V4/host" "$T/"
+cp "$V4/lib-cloud-config.sh" "$V4/release.env" "$T/"; cp -r "$V4/host" "$T/"
 
 D=sha256:0000000000000000000000000000000000000000000000000000000000000000
 COMMON="--project p --zone us-east1-b --account a@example.com --yes --image-digest ghcr.io/x/y@$D --vaultwarden-digest ghcr.io/v/w@$D"
