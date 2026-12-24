@@ -358,6 +358,7 @@ on_vm 'set -e; cd ~/bitwarden_gcloud; \
 # not a backup during any of it.
 LOCAL_BACKUP_DIR="${PWD}/bwgc-backups"
 mkdir -p "$LOCAL_BACKUP_DIR"
+chmod 700 "$LOCAL_BACKUP_DIR"
 REMOTE_BACKUP=$(on_vm 'ls -t ~/bitwarden_gcloud/bitwarden/backups/bw_backup_* 2>/dev/null | head -1' | tr -d '\r')
 if [ -n "$REMOTE_BACKUP" ]; then
 	gcloud compute scp "$INSTANCE:$REMOTE_BACKUP" "$LOCAL_BACKUP_DIR/" --zone "$ZONE"

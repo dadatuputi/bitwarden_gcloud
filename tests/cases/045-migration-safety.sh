@@ -292,3 +292,7 @@ assert_contains "$mig" 'records $DISK_NAME' "names the disk when it declares the
 
 assert_contains "$mig" 'TARGET_GB=$(( PAYLOAD_GB + HEADROOM_GB ))' "--force sizes the disk to hold the vault"
 assert_contains "$mig" "cos-update-strategy=update_enabled, or COS 117+" "--print-cloud-config names the metadata it needs beside it"
+
+# The local backup copy may be an unencrypted tar of the vault.
+assert_contains "$mig" 'chmod 700 "$LOCAL_BACKUP_DIR"' "the local backup directory is private"
+assert_contains "$upg" 'chmod 700 "$LOCAL_BACKUP_DIR"' "the upgrade's local backup directory is private"
