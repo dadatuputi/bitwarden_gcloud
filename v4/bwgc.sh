@@ -399,6 +399,8 @@ domain=$(printf "%s\n" "$proxy_env" | sed -n "s/^DOMAIN=//p")
 email=$(printf "%s\n" "$proxy_env" | sed -n "s/^EMAIL=//p")
 [ -n "$domain" ] || domain=$(sed -n "s#^DOMAIN=https://##p" $M/vaultwarden.env.tmp)
 printf "DOMAIN=%s\nEMAIL=%s\n" "$domain" "$email" > $M/bwgc.env.tmp
+countries=$(docker inspect countryblock --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^COUNTRIES=//p")
+[ -z "$countries" ] || printf "COUNTRIES=%s\n" "$countries" >> $M/bwgc.env.tmp
 
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p $M/backups
@@ -447,7 +449,7 @@ cmd_migrate() {
 Migrating $INSTANCE (v3) to $new (v4) in $PROJECT ($ZONE), data disk $DISK_NAME.
   - a backup is taken on the data disk and downloaded here first
   - $INSTANCE is stopped, not deleted: '$0 rollback' brings it back
-  - countryblock, fail2ban, ddclient and watchtower do not exist in v4
+  - the country block carries over (COUNTRIES); fail2ban, ddclient and watchtower do not exist in v4
 EOF
 	confirm "Continue?"
 	say "Service account, bucket, firewall"

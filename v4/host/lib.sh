@@ -74,3 +74,23 @@ wait_healthy() { # wait_healthy <unit> <seconds>
 	done
 	return 1
 }
+
+# Country block, set by COUNTRIES in bwgc.env. Sets CB_CHANGED=1 when the rules changed.
+countryblock_refresh() { # countryblock_refresh [--if-stale]
+	CB_CHANGED=0
+	f=$CADDY/custom/countryblock.caddy
+	COUNTRIES=$(sed -n 's/^COUNTRIES=//p' "$MOUNT/bwgc.env" 2>/dev/null | tail -1)
+	want=$(printf '%s' "$COUNTRIES" | tr 'A-Z,\t' 'a-z  ' | tr -s ' ' | sed 's/^ //; s/ $//')
+	if [ -z "$want" ]; then
+		[ -e "$f" ] && { rm -f "$f" "$f.prev"; CB_CHANGED=1; log "country block off"; }
+		rm -f "$STATE/last-countryblock-ok"
+		return 0
+	fi
+	if [ "${1:-}" = --if-stale ] && [ "$(head -1 "$f" 2>/dev/null)" = "# countries: $want" ]; then return 0; fi
+	before=$(cksum < "$f" 2>/dev/null || true)
+	export COUNTRIES
+	job --network bwgc --memory 96m --tmpfs /tmp -e HOME=/tmp -e XDG_DATA_HOME=/tmp -e XDG_CONFIG_HOME=/tmp \
+		-e COUNTRIES -e "DOMAIN=$DOMAIN" -e EMAIL=internal -v "$CADDY/custom:/etc/caddy/custom" -- countryblock || return 1
+	stamp last-countryblock-ok
+	[ "$(cksum < "$f" 2>/dev/null || true)" = "$before" ] || CB_CHANGED=1
+}

@@ -99,6 +99,7 @@ case "\$1 \$2" in
 "inspect bitwarden") [ \$# -gt 2 ] && cat "$T/env.bitwarden"; exit 0 ;;
 "inspect backup") cat "$T/env.backup"; exit 0 ;;
 "inspect proxy") cat "$T/env.proxy"; exit 0 ;;
+"inspect countryblock") printf 'COUNTRIES=CN AU\nTZ=UTC\n'; exit 0 ;;
 "exec bitwarden") cp "$D/bitwarden/db.sqlite3" "$D/bitwarden/db_20261224_000000.sqlite3"; exit 0 ;;
 esac
 exit 0
@@ -119,7 +120,7 @@ DOMAIN=https://vault.example.com
 ALERT_EMAIL=me@example.com
 EOF
 check "v3 env keeps allow-listed values byte for byte" 'cmp -s "$T/want.env" "$M/vaultwarden.env"'
-check "v3 bwgc.env has domain and email" '[ "$(cat "$M/bwgc.env" 2>/dev/null)" = "$(printf "DOMAIN=vault.example.com\nEMAIL=me@example.com")" ]'
+check "v3 bwgc.env has domain, email and the country block" '[ "$(cat "$M/bwgc.env" 2>/dev/null)" = "$(printf "DOMAIN=vault.example.com\nEMAIL=me@example.com\nCOUNTRIES=CN AU")" ]'
 check "v3 data moved and linked back" '[ -f "$M/data/rsa_key.pem" ] && [ -L "$D/bitwarden" ]'
 check "v3 caddy certificates copied" '[ -f "$M/caddy/data/x/cert" ]'
 check "v3 backup has the db and keys" 'tar -tzf "$M"/backups/v3-before-v4-*.tar.gz | grep -qx db.sqlite3 && tar -tzf "$M"/backups/v3-before-v4-*.tar.gz | grep -q rsa_key.pem'

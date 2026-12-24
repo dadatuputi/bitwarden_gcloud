@@ -3,7 +3,7 @@
 Not released. Nothing here is published under a tag that existing installs follow.
 
 v4 runs Vaultwarden on a Container-Optimized OS e2-micro with two containers and no
-compose, Watchtower, fail2ban or countryblock:
+compose, Watchtower, fail2ban or privileged containers (the country block is an opt-in Caddy rule):
 
 - `vaultwarden`: the upstream image, pinned by digest.
 - `bwgc`: stock Caddy plus the backup, check and image-verification jobs.
@@ -16,6 +16,7 @@ metadata server. systemd timers on the host:
 - back up to a local directory and to a Cloud Storage bucket the instance can write
   but not read, list or delete
 - check the host weekly and send mail when something is wrong
+- refresh the country block lists daily, when it is on
 - reboot into a staged COS update
 
 COS keeps patching itself (`cos-update-strategy=update_enabled`), so nobody has to pull
@@ -35,7 +36,37 @@ v4/bwgc.sh env --instance NAME --zone ZONE set SMTP_HOST=smtp.example.com
 ```
 
 A v3 install that keeps the vault on its boot disk runs `utilities/migrate-to-data-disk.sh`
-first. The Cloudflare tunnel, countryblock and fail2ban do not carry over.
+first. The Cloudflare tunnel and fail2ban do not carry over; the country block does.
+
+## Country block (opt-in)
+
+```sh
+v4/bwgc.sh env --instance NAME --zone ZONE --bwgc set COUNTRIES=cn,ru
+v4/bwgc.sh env --instance NAME --zone ZONE --bwgc unset COUNTRIES
+```
+
+Caddy drops every request from those countries' address ranges (ipdeny.com, the lists v3
+used) before it reaches Vaultwarden. The lists are refreshed daily; if a download fails or
+Caddy rejects the result, the previous lists stay. Let's Encrypt challenges are answered
+whatever the country. A v3 install that ran countryblock keeps its `COUNTRIES` on `migrate`.
+
+## No fail2ban in v4.0
+
+fail2ban bans by writing firewall rules, so it needs a container with host networking and
+`NET_ADMIN`, which is the privilege v4 removes, and COS has no package manager to run it on the
+host. The Caddy-side alternatives (caddy-ratelimit, a CrowdSec bouncer) need a custom Caddy
+build, which v4 also dropped. What protects logins instead:
+
+- Vaultwarden's own per-address rate limits, on by default: 10 login or 2FA attempts in a burst,
+  then one a minute (`LOGIN_RATELIMIT_*`); 3 admin logins, then one per 5 minutes. The admin
+  page is off unless `ADMIN_TOKEN` is set. Caddy passes the real client address, so the limits
+  apply per client.
+- Every guess costs the attacker the client-side key derivation (600,000 PBKDF2 rounds by
+  default), and two-step login stops a guessed password.
+- The country block above, for those who want it.
+
+Adding fail2ban back would mean either a third, privileged container that reads Vaultwarden's
+log file (and an image to sign and maintain), or a custom Caddy build with a rate-limit plugin.
 
 ## Layout
 

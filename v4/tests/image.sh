@@ -73,5 +73,38 @@ out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=11
 check "check flags an old COS and updates off" 'printf "%s" "$out" | grep -q "out of support" && printf "%s" "$out" | grep -q "automatic updates are off"'
 check "verify refuses a tag" '! docker run --rm --network none "$IMG" bwgc verify-bwgc ghcr.io/a/b:1 >/dev/null 2>&1'
 
+# Country block, with lists served from here: "xa" holds the address the test
+# connects from (Docker's gateway), on a later rule line; "xb" does not.
+mkdir -p "$T/lists"
+{ i=0; while [ $i -lt 100 ]; do echo "198.51.$i.0/24"; i=$((i + 1)); done; echo 172.16.0.0/12; echo 10.0.0.0/8; echo 192.168.0.0/16; } > "$T/lists/xa-aggregated.zone"
+echo 203.0.113.0/24 > "$T/lists/xb-aggregated.zone"
+python3 -m http.server 18099 --bind 127.0.0.1 --directory "$T/lists" >/dev/null 2>&1 &
+srv=$!
+sleep 1
+cb() { # cb <countries>
+	docker run --rm --network host $hard --tmpfs /tmp -e HOME=/tmp -e XDG_DATA_HOME=/tmp -e XDG_CONFIG_HOME=/tmp \
+		-e COUNTRIES="$1" -e DOMAIN=vault.test -e EMAIL=internal -e NO_PROXY='*' -e no_proxy='*' \
+		-e COUNTRYBLOCK_V4_URL=http://127.0.0.1:18099 -e COUNTRYBLOCK_V6_URL=http://127.0.0.1:18099/none \
+		-v "$T/caddy/custom:/etc/caddy/custom" "$IMG" bwgc countryblock
+}
+alive() { c -k -o /dev/null -w '%{http_code}' --resolve vault.test:18443:127.0.0.1 https://vault.test:18443/alive || true; }
+restart_proxy() { docker restart "$P-proxy" >/dev/null; sleep 4; }
+out=$(cb "XB" 2>&1 || true)
+check "country block writes rules ($out)" '[ -f "$T/caddy/custom/countryblock.caddy" ]'
+restart_proxy
+check "a country the client is not in still gets through" '[ "$(alive)" = 200 ]'
+out=$(cb "xb, XA" 2>&1 || true)
+check "rules span several lines" '[ "$(grep -c remote_ip "$T/caddy/custom/countryblock.caddy")" -gt 1 ]'
+restart_proxy
+check "a client in a blocked country is dropped" '[ "$(alive)" = 000 ]'
+check "plain http to a blocked client is still redirected (ACME challenges pass)" '[ "$(c -o /dev/null -w "%{http_code}" --resolve vault.test:18080:127.0.0.1 http://vault.test:18080/.well-known/acme-challenge/x || true)" != 000 ]'
+out=$(cb "zz" 2>&1 || true)
+check "an unknown country keeps the previous rules" 'grep -q "^# countries: xb xa$" "$T/caddy/custom/countryblock.caddy"'
+out=$(cb "" 2>&1 || true)
+check "COUNTRIES empty turns it off" '[ ! -e "$T/caddy/custom/countryblock.caddy" ]'
+restart_proxy
+check "served again once off" '[ "$(alive)" = 200 ]'
+kill "$srv" 2>/dev/null || true
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

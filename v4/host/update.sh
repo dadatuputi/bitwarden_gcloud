@@ -104,6 +104,20 @@ fi
 
 check_unit bwgc "$BWGC_IMAGE" || FAILED=1
 check_unit vaultwarden "$VW_IMAGE" || FAILED=1
+if countryblock_refresh; then
+	if [ "$CB_CHANGED" -eq 1 ]; then
+		systemctl restart bwgc.service
+		if ! wait_healthy bwgc 150; then
+			log "bwgc is not healthy with the new country block lists; going back"
+			f=$CADDY/custom/countryblock.caddy
+			if [ -e "$f.prev" ]; then mv "$f.prev" "$f"; else rm -f "$f"; fi
+			systemctl restart bwgc.service
+			FAILED=1
+		fi
+	fi
+else
+	log "could not refresh the country block lists; keeping the current ones"
+fi
 prune "${BWGC_IMAGE%:*}" bwgc
 prune "${VW_IMAGE%:*}" vaultwarden
 [ "$FAILED" -eq 0 ] && stamp last-update-ok
