@@ -336,6 +336,14 @@ EOF
 	say "Weekly check"
 	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
 	expect "$out" "bwgc check: all good" "the check finds nothing wrong"
+
+	say "Country block"
+	must "bwgc.sh env sets COUNTRIES" B env --instance "$I" --bwgc set COUNTRIES=cn,ru
+	must "served with the country block on" wait_for "the vault" 120 alive4 "$IP"
+	expect "$(on4 "$I" 'sudo head -1 /mnt/disks/bwgc/caddy/custom/countryblock.caddy')" "# countries: cn ru" "the rules are in place"
+	must "bwgc.sh env unsets COUNTRIES" B env --instance "$I" --bwgc unset COUNTRIES
+	must "served with the country block off" wait_for "the vault" 120 alive4 "$IP"
+	expect "$(on4 "$I" 'sudo ls /mnt/disks/bwgc/caddy/custom/countryblock.caddy 2>/dev/null || echo gone')" gone "the rules are gone"
 }
 
 # =================================================================================
