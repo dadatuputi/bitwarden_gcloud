@@ -14,7 +14,7 @@ The v3 instance is stopped, not deleted, so you can go back with one command.
 - ddclient and Watchtower are gone: the address is now reserved, so the DNS record never needs
   updating, and the host updates its own images.
 - fail2ban does not carry over; see [Why there is no fail2ban](../README.md#no-fail2ban-in-v40).
-  The country block does.
+  The country block moves into Google's firewall.
 
 ## Migrate
 
@@ -28,7 +28,7 @@ It:
 
 1. takes a backup on the v3 instance and downloads it to `./bwgc-backups/`
 2. carries over your domain, email, SMTP, admin token, push and other Vaultwarden settings,
-   the backup alert address and the country list
+   and the backup alert address, and puts the country list in Google's firewall
 3. stops v3, reserves its address if it was ephemeral, moves the data disk and the address to a
    new instance, `bitwarden-v4` (or `--name`), and waits until the vault answers
 4. on any failure, gives the disk and address back to v3 and starts it

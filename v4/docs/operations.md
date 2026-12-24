@@ -11,7 +11,7 @@ Nothing needs doing day to day. The host:
 - backs up daily and uploads to the bucket
 - checks itself every Monday and sends mail to `ALERT_EMAIL` when something is wrong: no recent
   backup or upload, no recent image update check, OS updates turned off, an OS release near the
-  end of its support, stale country lists, or backups outgrowing the free 5 GB
+  end of its support, or backups outgrowing the free 5 GB
 
 ## Commands
 
@@ -20,7 +20,7 @@ v4/bwgc.sh status --instance bwgc --zone ZONE           # units, images, last ba
 v4/bwgc.sh env --instance bwgc --zone ZONE show           # Vaultwarden settings, secrets hidden
 v4/bwgc.sh env --instance bwgc --zone ZONE set KEY=VALUE  # change and restart Vaultwarden
 v4/bwgc.sh env --instance bwgc --zone ZONE unset KEY
-v4/bwgc.sh env --instance bwgc --zone ZONE --bwgc set COUNTRIES=cn,ru   # Caddy settings
+v4/bwgc.sh countries --instance bwgc --zone ZONE cn,au     # drop HTTPS from these countries
 ```
 
 Any [Vaultwarden setting](https://github.com/dani-garcia/vaultwarden/blob/main/.env.template)
@@ -55,6 +55,13 @@ satisfied, or pass `--delete-old`.
 ## Country block
 
 ```sh
-v4/bwgc.sh env --instance bwgc --zone ZONE --bwgc set COUNTRIES=cn,ru
-v4/bwgc.sh env --instance bwgc --zone ZONE --bwgc unset COUNTRIES
+v4/bwgc.sh countries --instance bwgc --zone ZONE cn,au    # block
+v4/bwgc.sh countries --instance bwgc --zone ZONE          # show
+v4/bwgc.sh countries --instance bwgc --zone ZONE off      # unblock
 ```
+
+Google's firewall drops HTTPS from those countries before it reaches the instance, so scanners
+there get no reply and cause no billed outbound traffic. Google keeps the address lists current.
+It costs about $0.018 per GB of traffic the rule checks, a few cents a month for a household.
+The rule lives in a firewall policy that is checked before the network's ordinary firewall
+rules, so an older rule that allows port 443 cannot let blocked countries through.

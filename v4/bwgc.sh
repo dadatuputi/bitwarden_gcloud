@@ -8,6 +8,7 @@
 #   bwgc.sh upgrade-os --instance NAME         newest COS, newest host config
 #   bwgc.sh status     --instance NAME
 #   bwgc.sh env        --instance NAME [--bwgc] show | set KEY=VALUE... | unset KEY...
+#   bwgc.sh countries  --instance NAME [cn,au | off]   drop HTTPS from these countries
 #   bwgc.sh print-cloud-config [install options]
 #
 # Common options: --project P --zone Z --account A --yes --no-iap
@@ -81,7 +82,7 @@ vm_old() { # v3 instances: no OS Login, port 22 on their own address
 	gc compute ssh "$1" --zone "$ZONE" --command "$2" -- -o LogLevel=ERROR
 }
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 CMD=${1:-}; [ $# -gt 0 ] && shift
 case "$CMD" in -h|--help|"") usage ;; esac
@@ -245,40 +246,47 @@ ensure_firewall() {
 	fi
 }
 
-# Google's firewall drops HTTPS from COUNTRIES before it reaches the instance, so
-# scanners there get no reply and cause no billed outbound traffic. Port 80
-# stays open for Let's Encrypt; Caddy's own rule turns everything else away.
-CB_URL=https://www.ipdeny.com/ipblocks/data/aggregated
-country_firewall() { # country_firewall <instance>
+# A rule in a network firewall policy drops HTTPS from the listed countries at
+# Google's edge, so the instance never answers them. Google keeps the country
+# address lists. Port 80 stays open for Let's Encrypt.
+country_firewall() { # country_firewall <instance> <cn,au | off>
+	codes=$(printf '%s' "$2" | tr 'a-z \t' 'A-Z,,' | tr -s , | sed 's/^,//; s/,$//')
+	[ "$codes" != OFF ] || codes=
+	for c in $(printf '%s' "$codes" | tr , ' '); do
+		case "$c" in [A-Z][A-Z]) ;; *) die "not a two-letter country code: $c" ;; esac
+	done
 	load_settings "$1"
-	want=$(vm "$1" "sudo sed -n 's/^COUNTRIES=//p' $MOUNT/bwgc.env" | tail -1 \
-		| tr 'A-Z,\t\r' 'a-z   ' | tr -s ' ' | sed 's/^ //; s/ $//')
-	tmp=$(mktemp -d); keep=' '; : > "$tmp/all"
-	for c in $want; do
-		case "$c" in [a-z][a-z]) ;; *) rm -rf "$tmp"; die "not a two-letter country code: $c" ;; esac
-		curl -fsS --max-time 60 "$CB_URL/$c-aggregated.zone" | tr -d '\r' | grep -E '^[0-9.]+/[0-9]+$' > "$tmp/$c" || true
-		[ -s "$tmp/$c" ] || { rm -rf "$tmp"; die "could not fetch the address ranges for $c from $CB_URL"; }
-		split -l 4000 "$tmp/$c" "$tmp/$c.part."
-		n=0
-		for part in "$tmp/$c.part."*; do
-			n=$((n + 1)); r=$TAG-block-$c-$n; keep="$keep$r "
-			ranges=$(paste -sd, "$part")
-			if gc compute firewall-rules describe "$r" >/dev/null 2>&1; then
-				gc compute firewall-rules update "$r" --source-ranges "$ranges" >/dev/null
-			else
-				gc compute firewall-rules create "$r" --direction INGRESS --action deny --rules tcp:443 \
-					--priority 900 --source-ranges "$ranges" --target-tags "$TAG" >/dev/null
-			fi
-		done
-		cat "$tmp/$c" >> "$tmp/all"
-		echo "firewall blocks HTTPS from $c: $(wc -l < "$tmp/$c" | tr -d ' ') ranges in $n rule(s)"
-	done
-	for r in $(gc compute firewall-rules list --filter="name~^$TAG-block-" --format='value(name)'); do
-		case "$keep" in *" $r "*) ;; *) gc compute firewall-rules delete "$r" >/dev/null; echo "deleted firewall rule $r" ;; esac
-	done
-	{ echo "# countries: $want"; sort "$tmp/all"; } \
-		| vm "$1" "sudo sh -c 'umask 077; cat > $MOUNT/state/firewall-ranges.new && mv $MOUNT/state/firewall-ranges.new $MOUNT/state/firewall-ranges'"
-	rm -rf "$tmp"
+	sa=$(gc compute instances describe "$1" --zone "$ZONE" --format='value(serviceAccounts[0].email)')
+	net=$(gc compute instances describe "$1" --zone "$ZONE" --format='value(networkInterfaces[0].network.basename())')
+	pol=$TAG-countries
+	fp="--firewall-policy $pol --global-firewall-policy"
+	if [ -z "$codes" ]; then
+		# shellcheck disable=SC2086
+		if gc compute network-firewall-policies rules describe 900 $fp >/dev/null 2>&1; then
+			gc compute network-firewall-policies rules delete 900 $fp >/dev/null
+		fi
+		echo "the firewall blocks no countries"
+		return 0
+	fi
+	if ! gc compute network-firewall-policies describe "$pol" --global >/dev/null 2>&1; then
+		gc compute network-firewall-policies create "$pol" --global \
+			--description "bwgc: drop HTTPS from blocked countries" >/dev/null
+	fi
+	if ! gc compute network-firewall-policies associations list --firewall-policy "$pol" --global-firewall-policy \
+		--format='value(attachmentTarget)' 2>/dev/null | grep -q "/networks/$net\$"; then
+		gc compute network-firewall-policies associations create --firewall-policy "$pol" --global-firewall-policy \
+			--network "$net" --name "$pol-$net" >/dev/null
+	fi
+	# Policies are checked before the VPC rules, so the allow rule on 443 does not win first.
+	gc compute networks update "$net" --network-firewall-policy-enforcement-order BEFORE_CLASSIC_FIREWALL >/dev/null
+	# shellcheck disable=SC2086
+	if gc compute network-firewall-policies rules describe 900 $fp >/dev/null 2>&1; then
+		gc compute network-firewall-policies rules update 900 $fp --src-region-codes "$codes" >/dev/null
+	else
+		gc compute network-firewall-policies rules create 900 $fp --direction INGRESS --action deny \
+			--layer4-configs tcp:443 --src-region-codes "$codes" --target-service-accounts "$sa" >/dev/null
+	fi
+	echo "the firewall drops HTTPS from $codes"
 }
 
 ensure_address() { # ensure_address <name> -> sets ADDRESS
@@ -522,7 +530,6 @@ email=$(printf "%s\n" "$proxy_env" | sed -n "s/^EMAIL=//p")
 [ -n "$domain" ] || domain=$(sed -n "s#^DOMAIN=https://##p" $M/vaultwarden.env.tmp)
 printf "DOMAIN=%s\nEMAIL=%s\n" "$domain" "$email" > $M/bwgc.env.tmp
 countries=$(docker inspect countryblock --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^COUNTRIES=//p")
-[ -z "$countries" ] || printf "COUNTRIES=%s\n" "$countries" >> $M/bwgc.env.tmp
 [ -z "$countries" ] || echo "COUNTRIES $countries"
 
 ts=$(date -u +%Y%m%dT%H%M%SZ)
@@ -577,7 +584,7 @@ cmd_migrate() {
 Migrating $INSTANCE (v3) to $new (v4) in $PROJECT ($ZONE), data disk $DISK_NAME.
   - a backup is taken on the data disk and downloaded here first
   - $INSTANCE is stopped, not deleted: '$0 rollback' brings it back
-  - the country block carries over (COUNTRIES); fail2ban, ddclient and watchtower do not exist in v4
+  - the country block moves to Google's firewall; fail2ban, ddclient and watchtower do not exist in v4
 EOF
 	confirm "Continue?"
 	say "Service account, bucket, firewall"
@@ -613,7 +620,9 @@ EOF
 	replace_instance "$INSTANCE" "$new" 1 "bwgc-replaces=$INSTANCE"
 	rm -f "$CC" "$SETTINGS"
 	if [ -n "$carried" ]; then
-		( country_firewall "$new" ) || echo "WARNING: the firewall country block failed; retry with: $0 env --instance $new --zone $ZONE --bwgc set COUNTRIES=..." >&2
+		# A separate run, so set -e holds inside it.
+		sh "$0" countries --instance "$new" --zone "$ZONE" ${PROJECT:+--project "$PROJECT"} ${ACCOUNT:+--account "$ACCOUNT"} \
+			"$carried" || echo "WARNING: the country block did not carry over; retry with: $0 countries --instance $new --zone $ZONE $(printf '%s' "$carried" | tr ' ' ,)" >&2
 	fi
 	cat <<EOF
 
@@ -773,9 +782,18 @@ cmd_env() {
 	# Values travel base64-encoded, so no quoting reaches the remote shell.
 	b64=$(for a in "$@"; do printf '%s\n' "$a"; done | base64 | tr -d '\n')
 	printf 'TARGET=%s\nOP=%s\nARGS=%s\n%s' "$ENV_TARGET" "$op" "$b64" "$ENV_EDIT" | vm "$INSTANCE" 'sudo sh -s'
-	if [ "$ENV_TARGET" = bwgc ] && [ "$op" != show ]; then
-		for a in "$@"; do case "$a" in COUNTRIES|COUNTRIES=*) country_firewall "$INSTANCE"; break ;; esac; done
+}
+
+cmd_countries() {
+	need_zone
+	[ -n "$INSTANCE" ] || die "pass --instance"
+	if [ $# -eq 0 ]; then
+		load_settings "$INSTANCE"
+		gc compute network-firewall-policies rules describe 900 --firewall-policy "$TAG-countries" --global-firewall-policy \
+			--format='value(match.srcRegionCodes.list())' 2>/dev/null || echo "none"
+		return 0
 	fi
+	country_firewall "$INSTANCE" "$*"
 }
 
 cmd_print() {
@@ -794,6 +812,7 @@ restore) cmd_restore ;;
 upgrade-os) cmd_upgrade_os ;;
 status) cmd_status ;;
 env) cmd_env "$@" ;;
+countries) cmd_countries "$@" ;;
 print-cloud-config) cmd_print ;;
 *) usage 2 ;;
 esac

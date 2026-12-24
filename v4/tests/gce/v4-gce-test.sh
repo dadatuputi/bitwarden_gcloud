@@ -99,6 +99,16 @@ cleanup() {
 	for f in $(g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
 		del "firewall rule" "$f" compute firewall-rules delete "$f"
 	done
+	pol=$P-countries
+	if g compute network-firewall-policies describe "$pol" --global >/dev/null 2>&1; then
+		for a in $(g compute network-firewall-policies associations list --firewall-policy "$pol" --global-firewall-policy --format='value(name)' 2>/dev/null); do
+			del "policy association" "$a" compute network-firewall-policies associations delete --name "$a" --firewall-policy "$pol" --global-firewall-policy
+		done
+		del "firewall policy" "$pol" compute network-firewall-policies delete "$pol" --global
+	fi
+	if [ -n "${ORDER0:-}" ] && [ "$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)' 2>/dev/null)" != "$ORDER0" ]; then
+		del "policy order change on" default compute networks update default --network-firewall-policy-enforcement-order "$ORDER0"
+	fi
 	if g storage buckets describe "gs://$BUCKET" >/dev/null 2>&1; then
 		del bucket "$BUCKET" storage rm -r "gs://$BUCKET"
 	fi
@@ -114,6 +124,7 @@ cleanup() {
 	if [ -n "$left" ]; then echo "LEFT BEHIND: $left" >&2; else echo "nothing left behind"; fi
 }
 if [ -n "$CLEAN_ID" ]; then cleanup; exit 0; fi
+ORDER0=$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)' 2>/dev/null || true)
 
 JOURNAL='sudo journalctl -b --no-pager -n 400 -u vaultwarden -u bwgc -u bwgc-update -u bwgc-backup -u bwgc-check -u bwgc-firewall -u cloud-init -u cloud-final; sudo docker ps -a; sudo ls -la /mnt/disks/bwgc/state'
 save_logs() { # instance logs into ./v4-gce-logs-<id>, before cleanup deletes them
@@ -172,6 +183,7 @@ code() { # code <url> [curl args...]: HTTP status from this machine, 000 when re
 	printf '%s' "${c:-000}"
 }
 alive4() { [ "$(code "https://$DOMAIN/alive" --resolve "$DOMAIN:443:$1")" = 200 ]; }
+blocked4() { [ "$(code "https://$DOMAIN/alive" --resolve "$DOMAIN:443:$1" --max-time 5)" = 000 ]; }
 # Register an account through the API: the two-step flow, keys as fixtures.
 # The KDF iteration count marks the account: prelogin returns 600000 for an
 # address with no account.
@@ -379,13 +391,13 @@ EOF
 	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
 	expect "$out" "bwgc check: all good" "the check finds nothing wrong"
 
-	say "Country block"
-	must "bwgc.sh env sets COUNTRIES" B env --instance "$I" --bwgc set COUNTRIES=cn,ru
-	must "served with the country block on" wait_for "the vault" 120 alive4 "$IP"
-	expect "$(on4 "$I" 'sudo head -1 /mnt/disks/bwgc/caddy/custom/countryblock.caddy')" "# countries: cn ru" "the rules are in place"
-	must "bwgc.sh env unsets COUNTRIES" B env --instance "$I" --bwgc unset COUNTRIES
-	must "served with the country block off" wait_for "the vault" 120 alive4 "$IP"
-	expect "$(on4 "$I" 'sudo ls /mnt/disks/bwgc/caddy/custom/countryblock.caddy 2>/dev/null || echo gone')" gone "the rules are gone"
+	say "Country block in Google's firewall"
+	here=$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^loc=//p')
+	must "bwgc.sh countries blocks this machine's country (${here:-unknown})" B countries --instance "$I" "${here:-XX}"
+	if wait_for "HTTPS from here to be dropped" 180 blocked4 "$IP"; then pass "HTTPS from a blocked country gets no answer"; else fail "HTTPS from a blocked country gets no answer"; fi
+	expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "port 80 still answers, for Let's Encrypt"
+	must "bwgc.sh countries off" B countries --instance "$I" off
+	must "served again with no country blocked" wait_for "the vault" 180 alive4 "$IP"
 }
 
 # =================================================================================

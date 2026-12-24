@@ -47,8 +47,6 @@ pre() {
 		mkdir -p "$CADDY/data" "$CADDY/config" "$CADDY/custom"
 		chown -R 1000:1000 "$CADDY"
 		env_file "$MOUNT/bwgc.env" "DOMAIN=$DOMAIN" "EMAIL=$EMAIL" ${ACME_CA:+"ACME_CA=$ACME_CA"}
-		countryblock_refresh --if-stale || log "could not fetch the country block lists; serving without the change"
-		chown -R 1000:1000 "$CADDY/custom"
 		;;
 	esac
 	docker rm -f "$unit" >/dev/null 2>&1 || true

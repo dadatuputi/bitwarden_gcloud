@@ -31,7 +31,6 @@ cat > "$T/bin/docker" <<'EOF'
 #!/bin/sh
 printf 'docker %s\n' "$*" >> "$FB/calls"
 for a; do [ -n "$a" ] || { echo "docker: empty argument" >&2; exit 125; }; done
-norm() { printf '%s' "$1" | tr 'A-Z,\t' 'a-z  ' | tr -s ' ' | sed 's/^ //; s/ $//'; }
 case "$1" in
 network)
 	case "$2" in
@@ -56,8 +55,6 @@ run)
 	"bwgc verify-"*) [ ! -e "$FB/verify-fails" ] ;;
 	"bwgc backup") echo x > "$MNT/backups/bwgc-20261224.tar.gz"; echo bwgc-20261224.tar.gz ;;
 	"bwgc check") echo "all checks passed" ;;
-	"bwgc countryblock")
-		printf '# countries: %s\n' "$(norm "$COUNTRIES")" > "$MNT/caddy/custom/countryblock.caddy" ;;
 	*) echo "docker shim: unknown job $cmd" >&2; exit 1 ;;
 	esac ;;
 esac
@@ -112,7 +109,6 @@ check "bwgc is pinned to the install digest" '[ "$(st bwgc.digest)" = "$B1" ]'
 check "vaultwarden is pinned to the install digest" '[ "$(st vaultwarden.digest)" = "$V1" ]'
 check "the install digest of vaultwarden was verified" 'called "bwgc verify-vaultwarden $V1"'
 check "both env files exist" '[ -s "$MNT/bwgc.env" ] && [ -s "$MNT/vaultwarden.env" ]'
-check "no country block without COUNTRIES" '[ ! -e "$MNT/caddy/custom/countryblock.caddy" ]'
 check "run.sh start bwgc runs the pinned digest" 'host run.sh start bwgc && called "docker run --rm --name bwgc .* $B1\$"'
 check "run.sh start vaultwarden runs the pinned digest" 'host run.sh start vaultwarden && called "docker run --rm --name vaultwarden .* $V1\$"'
 check "pre again (a restart) succeeds" 'host run.sh pre bwgc && host run.sh pre vaultwarden'
@@ -148,13 +144,6 @@ check "and neither verifies nor records anything" '! called "verify-bwgc" && [ !
 check "the next pre pins the install digest again" 'host run.sh pre bwgc && [ "$(st bwgc.digest)" = "$B1" ]'
 tag "$R:4" "$B1"
 
-# --- country block -----------------------------------------------------------------
-printf 'COUNTRIES=CN, ru\n' >> "$MNT/bwgc.env"
-check "pre builds the country block when COUNTRIES is set" 'host run.sh pre bwgc && [ "$(head -1 "$MNT/caddy/custom/countryblock.caddy")" = "# countries: cn ru" ] && [ -n "$(st last-countryblock-ok)" ]'
-: > "$FB/calls"
-check "an unchanged country block does not restart bwgc" 'run_ update.sh && ! called "systemctl restart bwgc"'
-sed -i '/^COUNTRIES=/d' "$MNT/bwgc.env"
-check "removing COUNTRIES turns it off and restarts bwgc" 'run_ update.sh && [ ! -e "$MNT/caddy/custom/countryblock.caddy" ] && called "systemctl restart bwgc"'
 
 # --- first boot without a pinned Vaultwarden, vaultwarden unit first ----------------
 new_disk bootstrap

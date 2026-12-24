@@ -3,7 +3,7 @@
 Not released. Nothing here is published under a tag that existing installs follow.
 
 v4 runs Vaultwarden on a Container-Optimized OS e2-micro with two containers and no
-compose, Watchtower, fail2ban or privileged containers (the country block is an opt-in Caddy rule):
+compose, Watchtower, fail2ban or privileged containers (the country block is an opt-in Google firewall rule):
 
 - `vaultwarden`: the upstream image, pinned by digest.
 - `bwgc`: stock Caddy plus the backup, check and image-verification jobs.
@@ -16,7 +16,6 @@ metadata server. systemd timers on the host:
 - back up to a local directory and to a Cloud Storage bucket the instance can write
   but not read, list or delete
 - check the host weekly and send mail when something is wrong
-- refresh the country block lists daily, when it is on
 - reboot into a staged COS update
 
 COS keeps patching itself (`cos-update-strategy=update_enabled`), so nobody has to pull
@@ -39,19 +38,21 @@ v4/bwgc.sh env --instance NAME --zone ZONE set SMTP_HOST=smtp.example.com
 ```
 
 A v3 install that keeps the vault on its boot disk runs `utilities/migrate-to-data-disk.sh`
-first. The Cloudflare tunnel and fail2ban do not carry over; the country block does.
+first. The Cloudflare tunnel and fail2ban do not carry over; the country block moves to Google's firewall.
 
 ## Country block (opt-in)
 
 ```sh
-v4/bwgc.sh env --instance NAME --zone ZONE --bwgc set COUNTRIES=cn,ru
-v4/bwgc.sh env --instance NAME --zone ZONE --bwgc unset COUNTRIES
+v4/bwgc.sh countries --instance NAME --zone ZONE cn,ru
+v4/bwgc.sh countries --instance NAME --zone ZONE off
 ```
 
-Caddy drops every request from those countries' address ranges (ipdeny.com, the lists v3
-used) before it reaches Vaultwarden. The lists are refreshed daily; if a download fails or
-Caddy rejects the result, the previous lists stay. Let's Encrypt challenges are answered
-whatever the country. A v3 install that ran countryblock keeps its `COUNTRIES` on `migrate`.
+A rule in Google's firewall drops HTTPS from those countries before it reaches the instance,
+so the vault sends nothing back: no certificate, and no outbound traffic billed outside the
+free tier (which excludes China and Australia). Google keeps the country address lists. Port
+80 stays open so Let's Encrypt can always validate; it only redirects to HTTPS. The rule uses
+Cloud NGFW geolocation, billed at about $0.018 per GB of traffic it checks, which for one
+household vault is a few cents a month. `migrate` carries a v3 install's `COUNTRIES` over.
 
 ## No fail2ban in v4.0
 

@@ -40,6 +40,7 @@ case "$1 $2 $3" in
 	*accessConfigs*natIP*) cat "$I/$n/ip" 2>/dev/null || true ;;
 	*accessConfigs*name*) [ -s "$I/$n/ip" ] && echo external-nat || true ;;
 	*networkTier*) echo PREMIUM ;;
+	*network.basename*) echo default ;;
 	*tags.items*) cat "$I/$n/tags" ;;
 	*labels*) echo "bwgctest=1" ;;
 	*status*) cat "$I/$n/status" ;;
@@ -101,35 +102,32 @@ case "$1 $2 $3" in
 	*"healthy vaultwarden && healthy bwgc"*|*"curl -sf -o /dev/null http://localhost:80/alive"*)
 		[ -n "$disk" ] && [ ! -e "$G/unhealthy-$n" ] ;;
 	*"compose.sh up"*) echo "$n" >> "$G/compose-up" ;;
-	*"s/^COUNTRIES=//p"*) cat "$G/countries" 2>/dev/null || true ;;
-	*firewall-ranges*) cat > "$I/$n/firewall-ranges" ;;
 	*bwgc.digest*) echo "ghcr.io/x/y@sha256:1111111111111111111111111111111111111111111111111111111111111111" ;;
 	"sudo cat "*) echo archive ;;
 	*) echo "fake gcloud: unknown command for $n: $c" >&2; exit 1 ;;
 	esac ;;
-"compute firewall-rules describe") case "$4" in *-block-*) [ -e "$G/fw/$4" ] ;; esac ;;
-"compute firewall-rules create")
-	mkdir -p "$G/fw"
-	printf '%s %s %s %s\n' "$(arg --action "$@")" "$(arg --rules "$@")" "$(arg --priority "$@")" "$(arg --target-tags "$@")" > "$G/fw/$4"
-	arg --source-ranges "$@" | tr , '\n' >> "$G/fw/$4" ;;
-"compute firewall-rules update") head -1 "$G/fw/$4" > "$G/fw.x"; arg --source-ranges "$@" | tr , '\n' >> "$G/fw.x"; mv "$G/fw.x" "$G/fw/$4" ;;
-"compute firewall-rules list") ls "$G/fw" 2>/dev/null || true ;;
-"compute firewall-rules delete") rm -f "$G/fw/$4" ;;
+"compute firewall-rules describe") exit 0 ;;
+"compute network-firewall-policies describe") [ -e "$G/pol/$4" ] ;;
+"compute network-firewall-policies create") [ ! -e "$G/fw-broken" ] || exit 1; mkdir -p "$G/pol"; : > "$G/pol/$4" ;;
+"compute network-firewall-policies associations")
+	p=$(arg --firewall-policy "$@")
+	case "$4" in list) cat "$G/pol/$p.assoc" 2>/dev/null || true ;; create) echo "https://x/global/networks/$(arg --network "$@")" >> "$G/pol/$p.assoc" ;; esac ;;
+"compute networks update") arg --network-firewall-policy-enforcement-order "$@" > "$G/order-$4" ;;
+"compute network-firewall-policies rules")
+	p=$(arg --firewall-policy "$@"); r=$G/pol/$p.rule-$5
+	case "$4" in
+	describe) [ -e "$r" ] || exit 1; [ -z "$(arg --format "$@")" ] || sed -n 's/^codes //p' "$r" ;;
+	create) [ ! -e "$r" ] || exit 1
+		printf 'head %s %s %s %s\ncodes %s\n' "$(arg --direction "$@")" "$(arg --action "$@")" "$(arg --layer4-configs "$@")" "$(arg --target-service-accounts "$@")" "$(arg --src-region-codes "$@")" > "$r" ;;
+	update) [ -e "$r" ] || exit 1; sed -i "s/^codes .*/codes $(arg --src-region-codes "$@")/" "$r" ;;
+	delete) rm -f "$r" ;;
+	esac ;;
 "iam service-accounts describe"|"storage buckets describe") exit 0 ;;
 "storage buckets add-iam-policy-binding") exit 0 ;;
 *) echo "fake gcloud: unhandled: $*" >&2; exit 1 ;;
 esac
 EOF
 chmod +x "$T/bin/gcloud"
-cat > "$T/bin/curl" <<'EOF'
-#!/bin/sh
-for u; do :; done
-c=${u##*/}; c=${c%%-*}
-n=$(cat "$G/zone-$c" 2>/dev/null || echo 0)
-[ "$n" -gt 0 ] || exit 22
-i=0; while [ "$i" -lt "$n" ]; do echo "10.$((i / 256)).$((i % 256)).0/24"; i=$((i + 1)); done
-EOF
-chmod +x "$T/bin/curl"
 export PATH="$T/bin:$PATH" BWGC_WAIT_SLEEP=0 BWGC_WAIT_TRIES=3
 
 # The fake knows the conversion script by this marker.
@@ -220,36 +218,27 @@ check "upgrade-os succeeds" 'run upgrade-os --instance v4 --name v4b $COMMON && 
 # --- country block in Google's firewall ---------------------------------------------------
 world fw
 inst v4 RUNNING v3data 203.0.113.7 "bwgc"; echo "TAG='bwgc'" > "$G/i/v4/settings"
-echo 9000 > "$G/zone-cn"; echo 10 > "$G/zone-au"
-echo "CN, au" > "$G/countries"
-rule() { sed -n 1p "$G/fw/$1" 2>/dev/null; }
-size() { echo $(( $(wc -l < "$G/fw/$1") - 1 )); }
-rules() { ls "$G/fw" 2>/dev/null | tr '\n' ' '; }
+R=$G/pol/bwgc-countries.rule-900
 # shellcheck disable=SC2086
-check "env --bwgc set COUNTRIES writes deny rules" 'run env --instance v4 --bwgc $COMMON set COUNTRIES=CN,au && [ "$(rules)" = "bwgc-block-au-1 bwgc-block-cn-1 bwgc-block-cn-2 bwgc-block-cn-3 " ]'
-check "  that deny HTTPS only, ahead of the allow rule, on the vault's tag" '[ "$(rule bwgc-block-cn-1)" = "deny tcp:443 900 bwgc" ]'
-check "  at most 4000 ranges a rule, every range once" '[ "$(size bwgc-block-cn-1)" = 4000 ] && [ "$(size bwgc-block-cn-3)" = 1000 ] && [ "$(cat "$G"/fw/bwgc-block-cn-* | grep -c /)" = 9000 ]'
-check "  and tells the instance what it blocks" '[ "$(head -1 "$G/i/v4/firewall-ranges")" = "# countries: cn au" ] && [ "$(grep -c / "$G/i/v4/firewall-ranges")" = 9010 ]'
-echo 3000 > "$G/zone-cn"; echo cn > "$G/countries"
+check "countries writes a deny rule for HTTPS from those countries" 'run countries --instance v4 $COMMON cn,AU && [ "$(sed -n 1p "$R")" = "head INGRESS deny tcp:443 sa@p.iam.gserviceaccount.com" ] && [ "$(sed -n 2p "$R")" = "codes CN,AU" ]'
+check "  in a policy on the instance's network, checked before the VPC rules" '[ "$(cat "$G/pol/bwgc-countries.assoc")" = "https://x/global/networks/default" ] && [ "$(cat "$G/order-default")" = BEFORE_CLASSIC_FIREWALL ]'
 # shellcheck disable=SC2086
-check "fewer ranges and countries remove the rules no longer needed" 'run env --instance v4 --bwgc $COMMON set COUNTRIES=cn && [ "$(rules)" = "bwgc-block-cn-1 " ] && [ "$(size bwgc-block-cn-1)" = 3000 ]'
-: > "$G/countries"
+check "changing the countries updates the rule and nothing else" 'run countries --instance v4 $COMMON "cn ru" && [ "$(sed -n 2p "$R")" = "codes CN,RU" ] && [ "$(wc -l < "$G/pol/bwgc-countries.assoc")" = 1 ]'
 # shellcheck disable=SC2086
-check "unset COUNTRIES removes them all" 'run env --instance v4 --bwgc $COMMON unset COUNTRIES && [ -z "$(rules)" ] && [ "$(cat "$G/i/v4/firewall-ranges")" = "# countries: " ]'
-echo xx > "$G/countries"
+check "countries with no list shows them" 'run countries --instance v4 $COMMON && grep -qx "CN,RU" "$T/out"'
 # shellcheck disable=SC2086
-check "a country with no list fails and changes no rule" '! run env --instance v4 --bwgc $COMMON set COUNTRIES=xx && [ -z "$(rules)" ] && grep -q "could not fetch" "$T/out"'
+check "a code that is not two letters changes nothing" '! run countries --instance v4 $COMMON cn,xyz && [ "$(sed -n 2p "$R")" = "codes CN,RU" ]'
 # shellcheck disable=SC2086
-check "env on Vaultwarden leaves the firewall alone" 'run env --instance v4 $COMMON set COUNTRIES=cn && [ -z "$(rules)" ]'
+check "countries off removes the rule" 'run countries --instance v4 $COMMON off && [ ! -e "$R" ]'
 
 world fwmig
-echo 20 > "$G/zone-cn"; echo cn > "$G/v3-countries"; echo cn > "$G/countries"
+echo "CN AU" > "$G/v3-countries"
 # shellcheck disable=SC2086
-check "migrate carries the country block into the firewall" 'run migrate --instance v3 --name v4 $COMMON && [ "$(size bwgc-block-cn-1)" = 20 ] && serves v4'
+check "migrate carries v3's country list into the firewall" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && [ "$(sed -n 2p "$G/pol/bwgc-countries.rule-900")" = "codes CN,AU" ]'
 world fwmigbad
-echo cn > "$G/v3-countries"; echo cn > "$G/countries"
+echo "CN AU" > "$G/v3-countries"; : > "$G/fw-broken"
 # shellcheck disable=SC2086
-check "  and a failed firewall step still finishes the migration with a warning" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && grep -q "WARNING: the firewall country block failed" "$T/out"'
+check "  and when that fails the migration still finishes, with a warning" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && grep -q "countries --instance v4 --zone us-east1-b CN,AU" "$T/out"'
 
 echo
 echo "$pass passed, $fail failed"

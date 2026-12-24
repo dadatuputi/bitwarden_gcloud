@@ -4,7 +4,6 @@
 #   bwgc check                weekly health report, mailed when something is wrong
 #   bwgc verify-bwgc REF      cosign signature of a bwgc image by digest
 #   bwgc verify-vaultwarden REF   GitHub build attestation of a Vaultwarden image
-#   bwgc countryblock         Caddy rules dropping the address ranges of COUNTRIES
 set -eu
 
 # The host cloud-config this image expects at least. The check asks for the
@@ -102,20 +101,6 @@ check() {
 		fi
 	fi
 
-	if [ -n "$(countries)" ]; then
-		if [ -n "${LAST_COUNTRYBLOCK_OK:-}" ]; then
-			d=$(age_days "$LAST_COUNTRYBLOCK_OK")
-			[ "$d" -le 3 ] || add "the country block lists were last refreshed $d days ago"
-		else
-			add "the country block for $(countries) is not in place"
-		fi
-		if [ "${FIREWALL_COUNTRIES:-}" != "$(countries)" ]; then
-			add "Google's firewall blocks ${FIREWALL_COUNTRIES:-no countries}, not $(countries): run 'bwgc.sh env --bwgc set COUNTRIES=...' again"
-		elif [ "${FIREWALL_MISSING:-0}" -gt $(( ${FIREWALL_RANGES:-0} / 50 )) ]; then
-			add "$FIREWALL_MISSING address ranges of $(countries) are not in Google's firewall yet: run 'bwgc.sh env --bwgc set COUNTRIES=...' again"
-		fi
-	fi
-
 	if [ -n "${BACKUP_BYTES:-}" ] && [ -n "${BACKUP_BUCKET:-}" ]; then
 		total=$(( BACKUP_BYTES * ${BACKUP_RETENTION_DAYS:-90} ))
 		[ "$total" -lt 4000000000 ] || add "backups of this size kept for ${BACKUP_RETENTION_DAYS:-90} days need about $((total / 1000000000)) GB, over the 5 GB free tier"
@@ -155,43 +140,6 @@ mail_alert() {
 	return "$rc"
 }
 
-CB_V4=${COUNTRYBLOCK_V4_URL:-https://www.ipdeny.com/ipblocks/data/aggregated}
-CB_V6=${COUNTRYBLOCK_V6_URL:-https://www.ipdeny.com/ipv6/ipaddresses/aggregated}
-
-countries() { printf '%s' "${COUNTRIES:-}" | tr 'A-Z,\t' 'a-z  ' | tr -s ' ' | sed 's/^ //; s/ $//'; }
-
-ranges() { # ranges <url>: CIDR lines only
-	curl -fs --max-time 60 "$1" | tr -d '\r' | grep -E '^[0-9a-fA-F:.]+/[0-9]{1,3}$' || true
-}
-
-# Writes /etc/caddy/custom/countryblock.caddy, imported into the site block.
-# The previous file is kept as .prev and comes back if Caddy rejects the new one.
-countryblock() {
-	dir=/etc/caddy/custom; f=$dir/countryblock.caddy
-	list=$(countries)
-	if [ -z "$list" ]; then rm -f "$f" "$f.prev"; echo "country block off"; return 0; fi
-	new=$(mktemp)
-	{
-		printf '# countries: %s\n@bwgc_countryblock {\n' "$list"
-		for c in $list; do
-			case "$c" in [a-z][a-z]) ;; *) die "not a two-letter country code: $c" ;; esac
-			v4=$(ranges "$CB_V4/$c-aggregated.zone")
-			[ -n "$v4" ] || die "no IPv4 ranges for $c from $CB_V4"
-			v6=$(ranges "$CB_V6/$c-aggregated.zone")
-			[ -n "$v6" ] || log "no IPv6 ranges for $c; blocking IPv4 only"
-			printf '%s\n%s\n' "$v4" "$v6" | grep . | xargs -n 64 echo remote_ip | sed 's/^/\t/'
-		done
-		printf '}\nabort @bwgc_countryblock\n'
-	} > "$new"
-	[ -e "$f" ] && cp "$f" "$f.prev"
-	cp "$new" "$f"; rm -f "$new"
-	if ! caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
-		if [ -e "$f.prev" ]; then mv "$f.prev" "$f"; else rm -f "$f"; fi
-		die "Caddy rejected the country block rules; kept the previous ones"
-	fi
-	echo "country block on for $list: $(grep -c remote_ip "$f") rule lines"
-}
-
 by_digest() {
 	case "$1" in *@sha256:????????????????????????????????????????????????????????????????) ;; *) die "not an image by digest: $1" ;; esac
 }
@@ -217,7 +165,6 @@ backup) backup ;;
 check) check ;;
 verify-bwgc) verify_bwgc "${1:?image}" ;;
 verify-vaultwarden) verify_vaultwarden "${1:?image}" ;;
-countryblock) countryblock ;;
 version) cat /etc/bwgc-version ;;
-*) echo "usage: bwgc backup|check|countryblock|verify-bwgc REF|verify-vaultwarden REF|version" >&2; exit 2 ;;
+*) echo "usage: bwgc backup|check|verify-bwgc REF|verify-vaultwarden REF|version" >&2; exit 2 ;;
 esac
