@@ -256,7 +256,7 @@ EOF
 	expect "$(field dns-bwgc)" 401 "bwgc resolves names and reaches the internet"
 	expect "$(field vw)" "$VW_OLD" "vaultwarden runs the pinned digest"
 	expect "$(field version)" a "bwgc runs image A"
-	expect "$(field ports)" "22 80 443 " "listening on 22, 80 and 443 only"
+	expect "$(field ports)" "22 80 443" "listening on 22, 80 and 443 only"
 
 	say "From outside"
 	curl -sk --max-time 15 -D "$WORK/h" -o /dev/null --resolve "$DOMAIN:443:$IP" "https://$DOMAIN/" || true
@@ -379,12 +379,10 @@ migrate() {
 		--no-service-account --no-scopes --format=none
 	sshok() { [ "$(on3 "$V3" 'echo up')" = up ]; }
 	must "ssh to the v3 instance" wait_for "ssh" 300 sshok
-	SMTP_PW='pa ss"w$rd#1'
-	printf '%s\n' "SMTP_PASSWORD='$SMTP_PW'" > "$WORK/env-extra"
-	on3 "$V3" "set -e; git clone -q https://github.com/$REPO ~/bitwarden_gcloud; cd ~/bitwarden_gcloud; cp .env.template .env
-sed -i 's/^DOMAIN=.*/DOMAIN=$DOMAIN/; s/^EMAIL=.*/EMAIL=internal/' .env
-printf '\nBACKUP=local\nSIGNUPS_ALLOWED=true\nSMTP_HOST=smtp.example.com\n' >> .env" >/dev/null
-	on3 "$V3" 'cat >> ~/bitwarden_gcloud/.env' < "$WORK/env-extra"
+	SMTP_PW='pa ss"w$rd#1'	# as in v3-env.sh
+	sh "$V4/tests/v3-env.sh" "$DOMAIN" > "$WORK/v3.env"
+	on3 "$V3" "git clone -q https://github.com/$REPO ~/bitwarden_gcloud" >/dev/null
+	on3 "$V3" 'cat > ~/bitwarden_gcloud/.env' < "$WORK/v3.env"
 	on3 "$V3" 'cd ~/bitwarden_gcloud && sh utilities/install-alias.sh >/dev/null && . ~/.bwgc-compose.sh && docker-compose up -d >/dev/null 2>&1' || true
 	v3alive() { [ "$(on3 "$V3" 'docker exec backup curl -s -o /dev/null -w %{http_code} http://bitwarden:80/alive')" = 200 ]; }
 	must "v3 vault up" wait_for "the v3 vault" 420 v3alive

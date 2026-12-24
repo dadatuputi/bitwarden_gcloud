@@ -38,6 +38,9 @@ jobs:
       - name: First boot tests
         run: v4/tests/firstboot.sh
 
+      - name: v3 stack with the Google Cloud test's settings
+        run: v4/tests/v3-stack.sh
+
       - name: Build the image
         run: docker build --build-arg BWGC_VERSION=test-${{ github.sha }} -t bwgc-v4:test v4/image
 
@@ -56,19 +59,16 @@ jobs:
         run: |
           set -eu
           base=ttl.sh/bwgctest-v4-$(cat /proc/sys/kernel/random/uuid | tr -d -)
-          push() { # push <tag> <dockerfile text or empty>
-            if [ -n "$2" ]; then
-              printf '%s\n' "$2" | docker build -q --build-arg BWGC_VERSION="$1" -t "$base:$1-24h" -f - v4/image >/dev/null
-            else
-              docker tag bwgc-v4:test "$base:$1-24h"
-            fi
+          push() { # push <tag> <dockerfile text>
+            printf '%s\n' "$2" | docker build -q -t "$base:$1-24h" -f - v4/image >/dev/null
             docker push -q "$base:$1-24h" >/dev/null
             docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$base:$1-24h" | grep -m1 "^$base@sha256:"
           }
-          A=$(push a "")
-          B=$(push b "$(printf 'FROM bwgc-v4:test\nUSER 0\nRUN echo b > /etc/bwgc-version\nUSER 1000:1000\n')")
+          v() { printf 'FROM bwgc-v4:test\nUSER 0\nRUN echo %s > /etc/bwgc-version\nUSER 1000:1000\n' "$1"; }
+          A=$(push a "$(v a)")
+          B=$(push b "$(v b)")
           BAD=$(push bad "$(printf 'FROM bwgc-v4:test\nCMD ["caddy","run","--config","/etc/caddy/missing"]\n')")
-          UNSIGNED=$(push unsigned "$(printf 'FROM bwgc-v4:test\nUSER 0\nRUN echo unsigned > /etc/bwgc-version\nUSER 1000:1000\n')")
+          UNSIGNED=$(push unsigned "$(v unsigned)")
           for ref in "$A" "$B" "$BAD"; do cosign sign --yes "$ref" >/dev/null; done
           cosign verify --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/v4.yml@${GITHUB_REF}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com "$A" >/dev/null
