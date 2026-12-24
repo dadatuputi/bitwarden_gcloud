@@ -7,6 +7,8 @@
 # Options:
 #   --images FILE     test image list (BWGCTEST_*=...) instead of fetching it
 #                     from the newest successful v4 workflow run with gh
+#   --instance-sa EMAIL    the test instances run as this existing account
+#                     instead of one the run creates and deletes (CI.md)
 #   --only fresh|migrate   run one of the two scenarios
 #   --keep            leave everything up; clean later with --cleanup-only
 #   --acme NAME --acme-email ADDR
@@ -32,7 +34,7 @@ V4=$ROOT/v4
 REPO=dadatuputi/bitwarden_gcloud
 BRANCH=claude/project-thread-i6xzrc
 VW_OLD=ghcr.io/dani-garcia/vaultwarden@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191
-PROJECT='' ZONE='' ACCOUNT='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL=''
+PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL=''
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -40,6 +42,7 @@ while [ $# -gt 0 ]; do
 	--zone) ZONE=$2; shift 2 ;;
 	--account) ACCOUNT=$2; shift 2 ;;
 	--images) IMAGES=$2; shift 2 ;;
+	--instance-sa) INSTANCE_SA=$2; shift 2 ;;
 	--only) ONLY=$2; shift 2 ;;
 	--keep) KEEP=1; shift ;;
 	--acme) ACME=$2; shift 2 ;;
@@ -75,7 +78,7 @@ new_id() { printf '%s%s' "$(date -u +%m%d%H%M)" "$(od -An -N2 -tx1 /dev/urandom 
 ID=${CLEAN_ID:-$(new_id)}
 case "$ID" in *[!a-z0-9]*|"") echo "bad id: $ID" >&2; exit 2 ;; esac
 P=bwgctest-v4-$ID
-SA_EMAIL=$P@$PROJECT.iam.gserviceaccount.com
+SA_EMAIL=${INSTANCE_SA:-$P@$PROJECT.iam.gserviceaccount.com}
 BUCKET=$P
 WORK=$(mktemp -d)
 
@@ -135,7 +138,7 @@ cleanup() {
 	if g storage buckets describe "gs://$BUCKET" >/dev/null 2>&1; then
 		del bucket "$BUCKET" storage rm -r "gs://$BUCKET"
 	fi
-	if g iam service-accounts describe "$SA_EMAIL" >/dev/null 2>&1; then
+	if [ -z "$INSTANCE_SA" ] && g iam service-accounts describe "$SA_EMAIL" >/dev/null 2>&1; then
 		del "service account" "$P" iam service-accounts delete "$SA_EMAIL"
 	fi
 	left=$(
