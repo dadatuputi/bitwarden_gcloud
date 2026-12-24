@@ -15,6 +15,7 @@ mkdir -p "$T/bin"
 cat > "$T/bin/gcloud" <<'EOF'
 #!/bin/sh
 # State: $G/i/<name>/{status,disk,ip,tags,settings}, $G/a/<name> holds an address.
+"$GTREE" check "$@" 2>> "$REFUSED" || { echo "ERROR: (gcloud) refused: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do case "$1" in --project|--account) shift 2 ;; --quiet) shift ;; *) break ;; esac; done
 printf '%s\n' "$*" >> "$G/calls"
 I=$G/i
@@ -107,13 +108,17 @@ case "$1 $2 $3" in
 	*) echo "fake gcloud: unknown command for $n: $c" >&2; exit 1 ;;
 	esac ;;
 "compute firewall-rules describe") exit 0 ;;
-"compute network-firewall-policies describe") [ -e "$G/pol/$4" ] && cat "$G/pol/$4" ;;
+"compute network-firewall-policies describe") [ -e "$G/pol/$4" ] || exit 1
+	case "$(arg --format "$@")" in
+	*associations*name*) sed "s#.*/#$4-#" "$G/pol/$4.assoc" 2>/dev/null | paste -sd';' ;;
+	*attachmentTarget*) paste -sd';' "$G/pol/$4.assoc" 2>/dev/null || true ;;
+	*) cat "$G/pol/$4" ;;
+	esac ;;
 "compute network-firewall-policies create") [ ! -e "$G/fw-broken" ] || exit 1; mkdir -p "$G/pol"; arg --description "$@" > "$G/pol/$4" ;;
 "compute network-firewall-policies delete") rm -f "$G/pol/$4" ;;
 "compute network-firewall-policies associations")
 	p=$(arg --firewall-policy "$@")
 	case "$4" in
-	list) case "$(arg --format "$@")" in *name*) [ -s "$G/pol/$p.assoc" ] && echo "$p-default" || true ;; *) cat "$G/pol/$p.assoc" 2>/dev/null || true ;; esac ;;
 	create) echo "https://x/global/networks/$(arg --network "$@")" >> "$G/pol/$p.assoc" ;;
 	delete) rm -f "$G/pol/$p.assoc" ;;
 	esac ;;
@@ -135,7 +140,8 @@ case "$1 $2 $3" in
 esac
 EOF
 chmod +x "$T/bin/gcloud"
-export PATH="$T/bin:$PATH" BWGC_WAIT_SLEEP=0 BWGC_WAIT_TRIES=3
+export PATH="$T/bin:$PATH" BWGC_WAIT_SLEEP=0 BWGC_WAIT_TRIES=3 GTREE="$V4/tests/gcloud-tree.sh" REFUSED="$T/refused"
+: > "$T/refused"
 
 # The fake knows the conversion script by this marker.
 grep -q '^echo CONVERTED$' "$V4/bwgc.sh" || { echo "bwgc.sh no longer ends its conversion with CONVERTED" >&2; exit 1; }
@@ -251,6 +257,9 @@ world fwmigbad
 echo "CN AU" > "$G/v3-countries"; : > "$G/fw-broken"
 # shellcheck disable=SC2086
 check "  and when that fails the migration still finishes, with a warning" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && grep -q "countries --instance v4 --zone us-east1-b CN,AU" "$T/out"'
+
+check "every gcloud call is a real command with flags it takes" '[ ! -s "$T/refused" ] || { sort -u "$T/refused" > "$T/out"; false; }'
+check "  and every call written in v4 is too" '"$GTREE" audit "$V4"/bwgc.sh "$V4"/host/*.sh "$V4"/tests/gce/*.sh "$V4"/tests/gce/*.md "$V4"/docs/*.md "$V4"/README.md "$V4"/../.github/workflows/v4.yml > "$T/out" 2>&1'
 
 echo
 echo "$pass passed, $fail failed"

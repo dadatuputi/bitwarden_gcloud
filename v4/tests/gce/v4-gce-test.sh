@@ -71,6 +71,7 @@ fail() { RUN=$((RUN + 1)); FAILED=$((FAILED + 1)); printf '  FAIL %s\n' "$1"; [ 
 expect() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3" "expected '$2', got '$1'"; fi; }
 expect_in() { case "$1" in *"$2"*) pass "$3" ;; *) fail "$3" "'$2' not in: $(printf '%s' "$1" | head -c 300)" ;; esac; }
 must() { d=$1; shift; if "$@"; then pass "$d"; else fail "$d"; exit 1; fi; }
+try() { d=$1; shift; if "$@"; then pass "$d"; else fail "$d"; return 1; fi; }
 say() { printf '\n=== %s  (%s)\n' "$1" "$(date +%H:%M:%S)"; }
 
 # --- names ---------------------------------------------------------------------
@@ -118,7 +119,7 @@ cleanup() {
 	done
 	pol=$P-countries
 	if g compute network-firewall-policies describe "$pol" --global >/dev/null 2>&1; then
-		for a in $(g compute network-firewall-policies associations list --firewall-policy "$pol" --global-firewall-policy --format='value(name)' 2>/dev/null); do
+		for a in $(g compute network-firewall-policies describe "$pol" --global --format='value(associations[].name)' 2>/dev/null | tr ';' ' '); do
 			del "policy association" "$a" compute network-firewall-policies associations delete --name "$a" --firewall-policy "$pol" --global-firewall-policy
 		done
 		del "firewall policy" "$pol" compute network-firewall-policies delete "$pol" --global
@@ -146,6 +147,9 @@ cleanup() {
 		g compute disks list --filter="name~^$P" --format='value(name)' 2>/dev/null
 		g compute addresses list --filter="name~^$P" --format='value(name)' 2>/dev/null
 		g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null
+		g compute network-firewall-policies list --global --filter="name~^$P" --format='value(name)' 2>/dev/null
+		g monitoring policies list --filter="displayName~$P" --format='value(name)' 2>/dev/null
+		g monitoring uptime list-configs --filter="displayName~$P" --format='value(name)' 2>/dev/null
 		echo "${DNSLEFT:-}"
 	)
 	left=$(printf '%s\n' "$left" | grep . || true)
@@ -399,7 +403,7 @@ echo del \$(curl -s -o /dev/null -w %{http_code} -X DELETE -H \"Authorization: B
 	say "A broken image goes back"
 	setimg bad >/dev/null
 	expect "$(upd)" "$Bimg" "BAD was reverted to B"
-	expect "$(on4 "$I" 'sudo cat /mnt/disks/bwgc/state/rejected')" "$BAD" "BAD is remembered as rejected"
+	expect "$(on4 "$I" 'sudo cat /mnt/disks/bwgc/state/bwgc.rejected')" "$BAD" "BAD is remembered as rejected"
 	expect "$(code "https://$DOMAIN/alive" --resolve "$DOMAIN:443:$IP")" 200 "served from outside after the revert"
 
 	say "An unsigned image is refused"
@@ -432,13 +436,15 @@ EOF
 
 	say "Country block in Google's firewall"
 	here=$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^loc=//p')
-	must "bwgc.sh countries blocks this machine's country (${here:-unknown})" B countries --instance "$I" "${here:-XX}"
-	if wait_for "HTTPS from here to be dropped" 180 blocked4 "$IP"; then pass "HTTPS from a blocked country gets no answer"; else fail "HTTPS from a blocked country gets no answer"; fi
-	expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "port 80 still answers, for Let's Encrypt"
-	must "bwgc.sh countries off" B countries --instance "$I" off
+	if try "bwgc.sh countries blocks this machine's country (${here:-unknown})" B countries --instance "$I" "${here:-XX}"; then
+		try "HTTPS from a blocked country gets no answer" wait_for "HTTPS from here to be dropped" 180 blocked4 "$IP" || true
+		expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "port 80 still answers, for Let's Encrypt"
+	fi
+	try "bwgc.sh countries off" B countries --instance "$I" off \
+		|| g compute network-firewall-policies rules delete 900 --firewall-policy "$P-countries" --global-firewall-policy >/dev/null 2>&1 || true
 	expect "$(g compute networks describe default --format='value(networkFirewallPolicyEnforcementOrder)')" "$ORDER0" "  which puts the network's rule order back"
 	if g compute network-firewall-policies describe "$P-countries" --global >/dev/null 2>&1; then fail "  and removes the policy"; else pass "  and removes the policy"; fi
-	must "served again with no country blocked" wait_for "the vault" 180 alive4 "$IP"
+	try "served again with no country blocked" wait_for "the vault" 180 alive4 "$IP" || true
 }
 
 # =================================================================================

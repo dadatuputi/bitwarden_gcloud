@@ -27,6 +27,19 @@ from git to stay patched.
 Guides: [install](docs/install.md), [run](docs/operations.md),
 [move from v3](docs/migrate-from-v3.md).
 
+## Cost
+
+Google's [free tier](https://cloud.google.com/free/docs/free-cloud-features#compute) covers the
+defaults in us-west1, us-central1 and us-east1: the e2-micro, its 10 GB boot disk and the 15 GB
+data disk (30 GB free), backups up to 5 GB, the uptime check, and 1 GB of outbound traffic a
+month (not to China or Australia). Two things can bill:
+
+- the external IPv4 address. Google's [price list](https://cloud.google.com/vpc/network-pricing#ipaddress)
+  charges static and ephemeral addresses in use alike, about $3.65 a month, though v3 owners
+  have seen $0 for theirs. A reserved address that no instance uses costs more: delete it
+  when you delete the vault.
+- the country block, opt-in, a few cents a month.
+
 ## Use
 
 From Cloud Shell:

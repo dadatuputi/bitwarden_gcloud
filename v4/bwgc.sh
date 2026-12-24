@@ -136,7 +136,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$CMD" = print-cloud-config ] || command -v gcloud >/dev/null 2>&1 || die "gcloud not found; run this from Cloud Shell"
-[ -n "$PROJECT" ] || PROJECT=$(gcloud config get-value project 2>/dev/null || true)
+[ -n "$PROJECT" ] || PROJECT=$(gcloud config get project 2>/dev/null || true)
 [ -n "$PROJECT" ] || [ "$CMD" = print-cloud-config ] || die "no project: pass --project"
 
 valid() { # valid <what> <value> <pattern>
@@ -283,8 +283,7 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 		if gc compute network-firewall-policies rules describe 900 $fp >/dev/null 2>&1; then
 			gc compute network-firewall-policies rules delete 900 $fp >/dev/null
 		fi
-		# shellcheck disable=SC2086
-		for a in $(gc compute network-firewall-policies associations list $fp --format='value(name)' 2>/dev/null); do
+		for a in $(gc compute network-firewall-policies describe "$pol" --global --format='value(associations[].name)' | tr ';' ' '); do
 			# shellcheck disable=SC2086
 			gc compute network-firewall-policies associations delete --name "$a" $fp >/dev/null
 		done
@@ -295,9 +294,9 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 		echo "the firewall blocks no countries; network $net checks its rules in the order it had before"
 		return 0
 	fi
-	# shellcheck disable=SC2086
-	if ! gc compute network-firewall-policies associations list $fp \
-		--format='value(attachmentTarget)' 2>/dev/null | grep -q "/networks/$net\$"; then
+	if ! gc compute network-firewall-policies describe "$pol" --global \
+		--format='value(associations[].attachmentTarget)' | tr ';' '\n' | grep -q "/networks/$net\$"; then
+		# shellcheck disable=SC2086
 		gc compute network-firewall-policies associations create $fp --network "$net" --name "$pol-$net" >/dev/null
 	fi
 	if [ "$(gc compute networks describe "$net" --format='value(networkFirewallPolicyEnforcementOrder)')" != BEFORE_CLASSIC_FIREWALL ]; then
