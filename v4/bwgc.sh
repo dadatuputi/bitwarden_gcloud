@@ -620,6 +620,13 @@ old_answers() {
 	fi
 }
 
+drop_copy() { # the copy a boot-disk upgrade made; the old instance keeps the original
+	if gc compute disks delete "$NEW_DISK" --zone "$ZONE" >/dev/null 2>&1; then
+		echo "bwgc.sh: deleted $NEW_DISK, the copy of the vault; $OLD still has its own." >&2
+	else
+		echo "bwgc.sh: could not delete $NEW_DISK, the copy of the vault; delete it before trying again." >&2
+	fi
+}
 recover() {
 	set +e
 	echo >&2
@@ -628,8 +635,8 @@ recover() {
 		echo "bwgc.sh: FAILED. Starting the old containers on $OLD again." >&2
 		if [ -n "$NEW_DISK" ]; then
 			vm_old "$OLD" "sudo umount $MOUNT" >/dev/null 2>&1
-			gc compute instances detach-disk "$OLD" --disk "$NEW_DISK" --zone "$ZONE" >/dev/null 2>&1 \
-				&& echo "bwgc.sh: $NEW_DISK is detached and kept; delete it when you no longer need it." >&2
+			gc compute instances detach-disk "$OLD" --disk "$NEW_DISK" --zone "$ZONE" >/dev/null 2>&1
+			drop_copy
 		fi
 		vm_old "$OLD" "$V3_UP" >/dev/null 2>&1 ;;
 	replace)
@@ -642,7 +649,12 @@ recover() {
 				[ -z "$ac" ] || gc compute instances delete-access-config "$NEW" --zone "$ZONE" --access-config-name "$ac" >/dev/null 2>&1
 			fi
 		fi
-		[ "$DISK_MOVED" -eq 0 ] || gc compute instances attach-disk "$OLD" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null 2>&1
+		if [ -n "$NEW_DISK" ]; then
+			[ "$DISK_MOVED" -eq 1 ] || gc compute instances detach-disk "$OLD" --disk "$NEW_DISK" --zone "$ZONE" >/dev/null 2>&1
+			drop_copy
+		else
+			[ "$DISK_MOVED" -eq 0 ] || gc compute instances attach-disk "$OLD" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null 2>&1
+		fi
 		[ "$AC_MOVED" -eq 0 ] || gc compute instances add-access-config "$OLD" --zone "$ZONE" --address "$OLD_NATIP" >/dev/null 2>&1
 		[ "$OLD_STOPPED" -eq 0 ] || gc compute instances start "$OLD" --zone "$ZONE" >/dev/null 2>&1 ;;
 	esac

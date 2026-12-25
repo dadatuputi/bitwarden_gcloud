@@ -18,6 +18,9 @@
 #                     script creates the A record and always deletes it;
 #                     otherwise point one at the address it prints (TTL 60).
 #                     It waits 20 minutes for the record, then the certificate.
+#   --old KIND        the migrate scenario starts from an earlier install
+#                     instead of master on a data disk; KIND is one of the
+#                     names in OLD_KINDS below, newest first
 #   --cleanup-only ID delete what the run with that id created
 #
 # Every resource is named bwgctest-v4-<id>... and labelled bwgctest=<id>, and
@@ -35,7 +38,7 @@ V4=$ROOT/v4
 REPO=dadatuputi/bitwarden_gcloud
 BRANCH=v4
 VW_OLD=ghcr.io/dani-garcia/vaultwarden@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191
-PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' CB_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL=''
+PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' CB_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL='' OLD=''
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -49,6 +52,7 @@ while [ $# -gt 0 ]; do
 	--keep) KEEP=1; shift ;;
 	--acme) ACME=$2; shift 2 ;;
 	--acme-email) ACME_EMAIL=$2; shift 2 ;;
+	--old) OLD=$2; shift 2 ;;
 	--cleanup-only) CLEAN_ID=$2; shift 2 ;;
 	-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -60,6 +64,24 @@ case "$ZONE" in us-central1-*) echo "pick a zone outside us-central1; the produc
 [ -z "$ACME" ] || [ -n "$ACME_EMAIL" ] || { echo "--acme needs --acme-email" >&2; exit 2; }
 case "$ONLY" in ""|fresh|migrate) ;; *) echo "--only takes fresh or migrate" >&2; exit 2 ;; esac
 REGION=${ZONE%-*}
+# kind: ref, the Vaultwarden image it starts on (- keeps the file's), data
+# disk (1: utilities/migrate-to-data-disk.sh first), tunnel overlay
+OLD_KINDS='
+v3.3.0          v3.3.0   -                                   1 0
+v3.3.0-tunnel   v3.3.0   -                                   1 1
+2026-01         26afb58  vaultwarden/server:1.35.1-alpine    0 0
+2023-11         3126460  vaultwarden/server:1.30.1-alpine    0 0
+2023-04         df14647  vaultwarden/server:1.28.1-alpine    0 0
+2021-04         a0b1c16  vaultwarden/server:1.21.0-alpine    0 0
+2020-06         9095f00  bitwardenrs/server:1.15.1-alpine    0 0
+'
+V3_REF='' V3_VW='-' V3_DISK=1 V3_TUNNEL=0
+if [ -n "$OLD" ]; then
+	# shellcheck disable=SC2046
+	set -- $(printf '%s\n' "$OLD_KINDS" | awk -v k="$OLD" '$1 == k')
+	[ $# -eq 5 ] || { echo "--old takes one of: $(printf '%s\n' "$OLD_KINDS" | awk 'NF {printf "%s ", $1}')" >&2; exit 2; }
+	V3_REF=$2 V3_VW=$3 V3_DISK=$4 V3_TUNNEL=$5
+fi
 
 # Every gcloud this script or its children run goes to this project and account.
 export CLOUDSDK_CORE_PROJECT="$PROJECT" CLOUDSDK_CORE_ACCOUNT="$ACCOUNT" CLOUDSDK_COMPUTE_ZONE="$ZONE" \
@@ -560,23 +582,49 @@ migrate() {
 	must "ssh to the v3 instance" wait_for "ssh" 300 sshok
 	SMTP_PW='pa ss"w$rd#1'	# as in v3-env.sh
 	sh "$V4/tests/v3-env.sh" "$DOMAIN" > "$WORK/v3.env"
-	on3 "$V3" "git clone -q https://github.com/$REPO ~/bitwarden_gcloud" >/dev/null
+	on3 "$V3" "git clone -q https://github.com/$REPO ~/bitwarden_gcloud${V3_REF:+ && git -C ~/bitwarden_gcloud checkout -q $V3_REF}" >/dev/null
+	if [ "$V3_TUNNEL" = 1 ]; then
+		printf 'COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml\nTUNNEL_TOKEN=not-a-real-token\n' >> "$WORK/v3.env"
+	fi
 	on3 "$V3" 'cat > ~/bitwarden_gcloud/.env' < "$WORK/v3.env"
-	on3 "$V3" 'cd ~/bitwarden_gcloud && sh utilities/install-alias.sh >/dev/null && . ~/.bwgc-compose.sh && docker-compose up -d >/dev/null 2>&1' || true
-	v3alive() { [ "$(on3 "$V3" 'docker exec backup curl -s -o /dev/null -w %{http_code} http://bitwarden:80/alive')" = 200 ]; }
-	must "v3 vault up" wait_for "the v3 vault" 420 v3alive
-	expect "$(on3 "$V3" 'docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" | grep ^SMTP_PASSWORD=')" "SMTP_PASSWORD=$SMTP_PW" "v3 container has the awkward password"
+	if [ "$V3_VW" != - ]; then
+		on3 "$V3" "cd ~/bitwarden_gcloud && awk -v img='$V3_VW' '/^  bitwarden:/ {s=1} s && /^ *image:/ {sub(/image:.*/, \"image: \" img); s=0} {print}' docker-compose.yml > dc && cat dc > docker-compose.yml && rm dc"
+	fi
+	# Each era's own way to run compose on COS.
+	on3 "$V3" 'cd ~/bitwarden_gcloud
+if grep -q bwgc-compose utilities/install-alias.sh; then sh utilities/install-alias.sh >/dev/null; . ~/.bwgc-compose.sh; docker-compose up -d
+elif grep -q "docker compose" utilities/install-alias.sh; then docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:$PWD" -w="$PWD" docker compose up -d
+else docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:$PWD" -w="$PWD" docker/compose up -d; fi >/dev/null 2>&1' || true
+	[ "$V3_VW" = - ] || on3 "$V3" 'docker stop watchtower >/dev/null 2>&1; true' >/dev/null
+	cv() { on3 "$V3" "docker run --rm -i --network container:bitwarden curlimages/curl:8.11.1 $1"; }
+	v3alive() { [ "$(cv '-s -o /dev/null -w %{http_code} http://localhost:80/alive')" = 200 ]; }
+	prelogin3() { printf '{"email":"%s"}' "$1" | cv "-s -X POST http://localhost:80/api/accounts/prelogin -H Content-Type:application/json -d @-"; }
+	must "v3 vault up" wait_for "the v3 vault" 600 v3alive
+	V3_PW=$(on3 "$V3" 'docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" | sed -n "s/^SMTP_PASSWORD=//p"')
+	if [ "$V3_PW" = "$SMTP_PW" ]; then pass "v3 container has the awkward password"
+	elif [ -n "$V3_PW" ]; then pass "v3 container has the awkward password, as this era's compose reads it: $V3_PW"
+	else fail "v3 container has a mail password"; fi
+	echo "  v3 runs $(on3 "$V3" 'docker inspect bitwarden --format {{.Config.Image}}')"
 	E3=c-$ID@example.test
-	r=$(printf '%s\n' "$REGISTER" | on3 "$V3" "docker exec -i backup sh -s $E3 634567 http://bitwarden:80")
+	r=$(cv "-s -o /dev/null -w %{http_code} -X POST http://localhost:80/api/accounts/register -H Content-Type:application/json -d @-" <<EOF
+{"name":"t","email":"$E3","masterPasswordHash":"fixture-not-a-hash-0000000000000000","masterPasswordHint":null,"key":"2.fx|fx|fx","kdf":0,"kdfIterations":634567,"keys":{"publicKey":"fx","encryptedPrivateKey":"2.fx|fx|fx"}}
+EOF
+)
 	expect "$r" 200 "v3 account registered"
-	on3 "$V3" "d=\$HOME/bitwarden_gcloud/bitwarden/attachments/v4test; sudo mkdir -p \$d && echo $ID | sudo tee \$d/marker" >/dev/null
+	v3data() { on3 "$V3" 'docker inspect bitwarden --format "{{range .Mounts}}{{if eq .Destination \"/data\"}}{{.Source}}{{end}}{{end}}"'; }
+	DATA3=$(v3data)
+	on3 "$V3" "d=$DATA3/attachments/v4test; sudo mkdir -p \$d && echo $ID | sudo tee \$d/marker" >/dev/null
 
-	say "v3 onto a data disk (utilities/migrate-to-data-disk.sh)"
-	must "migrate-to-data-disk.sh" sh -c "cd '$WORK' && '$ROOT/utilities/migrate-to-data-disk.sh' --instance '$V3' --zone '$ZONE' --disk-name '$D3' --yes >'$WORK/m2dd.log' 2>&1" \
-		|| { tail -20 "$WORK/m2dd.log"; exit 1; }
-	must "v3 vault up on the data disk" wait_for "the v3 vault" 300 v3alive
+	if [ "$V3_DISK" = 1 ]; then
+		say "v3 onto a data disk (utilities/migrate-to-data-disk.sh)"
+		must "migrate-to-data-disk.sh" sh -c "cd '$WORK' && '$ROOT/utilities/migrate-to-data-disk.sh' --instance '$V3' --zone '$ZONE' --disk-name '$D3' --yes >'$WORK/m2dd.log' 2>&1" \
+			|| { tail -20 "$WORK/m2dd.log"; exit 1; }
+		must "v3 vault up on the data disk" wait_for "the v3 vault" 300 v3alive
+		DATA3=$(v3data)
+	fi
 	IP3=$(ip_of "$V3")
 
+	[ "$V3_TUNNEL" = 0 ] || COMMON="$COMMON --drop-tunnel"
 	say "A migration that fails after v3 is stopped puts v3 back"
 	# Compute Engine refuses an upper-case label key, so the create fails once
 	# v3 has been stopped and its disk and address moved.
@@ -590,8 +638,7 @@ migrate() {
 	expect "$(g compute instances describe "$V3" --zone "$ZONE" --format='value(status)')" RUNNING "v3 is running again"
 	expect "$(ip_of "$V3")" "$IP3" "v3 has its address again"
 	if wait_for "the v3 vault" 300 v3alive; then pass "v3 serves again after the failed migration"; else fail "v3 serves again after the failed migration"; fi
-	out=$(printf '%s\n' "$PRELOGIN" | on3 "$V3" "docker exec -i backup sh -s $E3 http://bitwarden:80")
-	expect_in "$out" 634567 "after the failed migration: the account is there"
+	expect_in "$(prelogin3 "$E3")" 634567 "after the failed migration: the account is there"
 	tail -5 "$WORK/migfail.log" | sed 's/^/       /'
 
 	say "v3 to v4 (bwgc.sh migrate)"
@@ -604,14 +651,14 @@ migrate() {
 	out=$(printf '%s\n' "$PRELOGIN" | on4 "$M4" "sudo docker exec -i vaultwarden sh -s $E3 http://localhost:8080")
 	expect_in "$out" 634567 "migrated: the account is there"
 	expect "$(on4 "$M4" 'sudo cat /mnt/disks/bwgc/data/attachments/v4test/marker')" "$ID" "migrated: the attachment is there"
-	expect "$(g secrets versions access latest --secret "$P-secrets" | sed -n 's/^SMTP_PASSWORD=//p')" "$SMTP_PW" "migrated: the awkward password is in Secret Manager byte for byte"
+	expect "$(g secrets versions access latest --secret "$P-secrets" | sed -n 's/^SMTP_PASSWORD=//p')" "$V3_PW" "migrated: the awkward password is in Secret Manager byte for byte"
 	g compute instances describe "$M4" --zone "$ZONE" --format='value(metadata.items.vault-settings)' > "$WORK/vs-m4"
 	expect "$(grep -c '^SMTP_PASSWORD=' "$WORK/vs-m4")" 0 "  and not in vault-settings"
 	expect "$(on4 "$M4" 'sudo grep -rlsF -f /dev/stdin /mnt/disks/bwgc; echo searched' <<EOF
-$SMTP_PW
+$V3_PW
 EOF
 )" searched "  or on the disk"
-	expect "$(on4 "$M4" 'sudo docker exec vaultwarden cat /run/secrets/SMTP_PASSWORD')" "$SMTP_PW" "migrated: vaultwarden reads the same password from its file"
+	expect "$(on4 "$M4" 'sudo docker exec vaultwarden cat /run/secrets/SMTP_PASSWORD')" "$V3_PW" "migrated: vaultwarden reads the same password from its file"
 	expect "$(grep '^DOMAIN=' "$WORK/vs-m4")" "DOMAIN=$DOMAIN" "migrated: the domain carried over into vault-settings"
 	expect "$(grep -c '^SMTP_HOST=.' "$WORK/vs-m4")" 1 "migrated: the mail settings too"
 
@@ -623,9 +670,8 @@ EOF
 	expect "$(g compute instances describe "$M4" --zone "$ZONE" --format='value(status)')" TERMINATED "v4 is stopped"
 	expect "$(ip_of "$V3")" "$IP3" "v3 has its address back"
 	must "v3 vault up again" wait_for "the v3 vault" 420 v3alive
-	out=$(printf '%s\n' "$PRELOGIN" | on3 "$V3" "docker exec -i backup sh -s $E3 http://bitwarden:80")
-	expect_in "$out" 634567 "rolled back: the account is there"
-	expect "$(on3 "$V3" 'sudo cat /mnt/disks/bwgc/bitwarden_gcloud/bitwarden/attachments/v4test/marker')" "$ID" "rolled back: the attachment is there"
+	expect_in "$(prelogin3 "$E3")" 634567 "rolled back: the account is there"
+	expect "$(on3 "$V3" "sudo cat $DATA3/attachments/v4test/marker")" "$ID" "rolled back: the attachment is there"
 }
 
 case "$ONLY" in

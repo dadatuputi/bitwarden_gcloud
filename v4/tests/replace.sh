@@ -48,6 +48,7 @@ case "$1 $2 $3" in
 	*bwgc-settings*) cat "$I/$n/settings" 2>/dev/null || true ;;
 	*vault-settings*) cat "$I/$n/vs" 2>/dev/null || true ;;
 	*serviceAccounts*) cat "$I/$n/sa" 2>/dev/null || echo "sa@p.iam.gserviceaccount.com" ;;
+	*bwgc-v3-boot-disk*) [ ! -e "$I/$n/bootcopy" ] || echo 1 ;;
 	*bwgc-country-rules*) sed -n 's/^bwgc-country-rules=//p' "$I/$n/md" 2>/dev/null || true ;;
 	esac ;;
 "compute instances stop") failing "stop $4" && exit 1; echo TERMINATED > "$I/$4/status" ;;
@@ -80,7 +81,8 @@ case "$1 $2 $3" in
 	for kv in $(printf '%s\n' "$m" | tr , ' '); do
 		case "$kv" in bwgc-settings=*) cp "${kv#*=}" "$I/$n/settings" ;; vault-settings=*) cp "${kv#*=}" "$I/$n/vs" ;; esac
 	done
-	arg --metadata "$@" | tr , '\n' | grep '^bwgc-country-rules=' > "$I/$n/md" || rm -f "$I/$n/md" ;;
+	arg --metadata "$@" | tr , '\n' | grep '^bwgc-country-rules=' > "$I/$n/md" || rm -f "$I/$n/md"
+	arg --metadata "$@" | tr , '\n' | grep -q '^bwgc-v3-boot-disk=1' && : > "$I/$n/bootcopy"; true ;;
 "compute instances delete") rm -rf "${I:?}/$4" ;;
 "compute addresses list")
 	ip=$(arg --filter "$@"); ip=${ip#address=}
@@ -99,7 +101,8 @@ case "$1 $2 $3" in
 		in=$(cat)
 		case "$in" in
 		*STAGE=probe*V3CONVERT_MARK*)
-			printf 'KIND data-disk\nDATA /mnt/disks/bwgc/bitwarden_gcloud/bitwarden\nSIZE_KB 2048\nVW vaultwarden/server:latest-alpine\n'
+			if [ -e "$G/boot-$n" ]; then echo "KIND boot-disk"; else echo "KIND data-disk"; fi
+			printf 'DATA /mnt/disks/bwgc/bitwarden_gcloud/bitwarden\nSIZE_KB 2048\nVW vaultwarden/server:latest-alpine\n'
 			[ ! -e "$G/v3-tunnel" ] || echo TUNNEL
 			printf 'DOMAIN vault.example.com\nEMAIL me@example.com\nSETTING SIGNUPS_ALLOWED=false\n'
 			echo "SECRETS $(printf 'ADMIN_TOKEN=tok\nSMTP_PASSWORD=p w\n' | base64 | tr -d '\n')"
@@ -117,7 +120,7 @@ case "$1 $2 $3" in
 		failing "health $n" && : > "$G/unhealthy-$n"
 		[ -n "$disk" ] && [ ! -e "$G/unhealthy-$n" ] && echo "active active 200" || echo "inactive inactive" ;;
 	*"healthy vaultwarden && healthy bwgc"*|*"curl -sf -o /dev/null http://localhost:80/alive"*)
-		[ -n "$disk" ] && [ ! -e "$G/unhealthy-$n" ] ;;
+		{ [ -n "$disk" ] || [ -e "$G/boot-$n" ]; } && [ ! -e "$G/unhealthy-$n" ] ;;
 	*"compose.sh up"*) echo "$n" >> "$G/compose-up" ;;
 	*bwgc.digest*) echo "ghcr.io/x/y@sha256:1111111111111111111111111111111111111111111111111111111111111111" ;;
 	"sudo cat "*) echo archive ;;
@@ -179,6 +182,9 @@ case "$1 $2 $3" in
 "secrets versions list") ls "$G/sec/$4" | grep -vx '.*\.gone' | sort -rn ;;
 "secrets versions destroy") s=$G/sec/$(arg --secret "$@"); mv "$s/$4" "$s/$4.gone" ;;
 "iam service-accounts describe") case "$4" in bwgc-countries@*) grep -qx bwgc-countries "$G/sas" 2>/dev/null ;; *) exit 0 ;; esac ;;
+"compute disks describe") [ -e "$G/disks/$4" ] ;;
+"compute disks create") failing "disk create" && exit 1; mkdir -p "$G/disks"; [ ! -e "$G/disks/$4" ] && : > "$G/disks/$4" ;;
+"compute disks delete") [ -z "$(holder "$4")" ] || { echo "ERROR: $4 is in use" >&2; exit 1; }; rm "$G/disks/$4" ;;
 "storage buckets describe") exit 0 ;;
 "storage buckets add-iam-policy-binding") exit 0 ;;
 *) echo "fake gcloud: unhandled: $*" >&2; exit 1 ;;
@@ -348,6 +354,16 @@ echo "CN" > "$G/v3-countries"; : > "$G/fw-broken"
 # shellcheck disable=SC2086
 check "a block that fails to carry over still migrates, with a warning" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && grep -q "did not carry over" "$T/out"'
 unset BWGC_CB_URL BWGC_CB_IMAGE
+world boot
+: > "$G/boot-v3"; : > "$G/i/v3/disk"
+# shellcheck disable=SC2086
+check "a boot-disk install fails at create, and the copy goes" '! FAIL_AT="create v4" run migrate --instance v3 --name v4 $COMMON && [ ! -e "$G/disks/v4-data" ] && [ "$(st v3 status)" = RUNNING ] && [ -z "$(st v3 disk)" ] && [ "$(st v3 ip)" = 203.0.113.7 ]'
+rm -f "$G/failed"
+# shellcheck disable=SC2086
+check "a boot-disk install migrates onto a new disk with a copy" 'run migrate --instance v3 --name v4 $COMMON && [ "$(st v4 disk)" = v4-data ] && [ "$(st v4 ip)" = 203.0.113.7 ] && [ "$(st v3 status)" = TERMINATED ] && grep -q "as it is now" "$T/out"'
+check "  and v4 knows its old instance kept the original" 'grep -q "bwgc-v3-boot-disk=1" "$G/calls"'
+# shellcheck disable=SC2086
+check "rollback starts the old instance without the copy" 'run rollback --instance v4 --to v3 $COMMON && [ "$(st v3 status)" = RUNNING ] && [ -z "$(st v3 disk)" ] && [ "$(st v3 ip)" = 203.0.113.7 ] && [ -e "$G/disks/v4-data" ]'
 world tunnel
 : > "$G/v3-tunnel"
 # shellcheck disable=SC2086

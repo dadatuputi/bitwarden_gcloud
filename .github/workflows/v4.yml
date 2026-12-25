@@ -22,6 +22,10 @@ on:
         description: Fresh install gets a Let's Encrypt staging certificate for v4-e2e.north.men
         type: boolean
         default: false
+      old:
+        description: Migrate scenario from earlier installs instead (all, or one name from OLD_KINDS in v4/tests/gce/v4-gce-test.sh)
+        type: string
+        default: ""
       vm_image:
         description: Also push this build, signed, as NAME:24h for a long-running test VM (ttl.sh/bwgc-v4-vm-<16+ random chars>)
         type: string
@@ -157,8 +161,13 @@ jobs:
       github.ref == 'refs/heads/v4' && vars.V4_GCE_PROVIDER != ''
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        old: ${{ fromJSON(inputs.old == 'all' && '["v3.3.0","v3.3.0-tunnel","2026-01","2023-11","2023-04","2021-04","2020-06"]' || format('["{0}"]', inputs.old)) }}
     concurrency:
-      group: v4-gce
+      group: v4-gce-${{ matrix.old }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -183,6 +192,7 @@ jobs:
         env:
           IMAGES: ${{ needs.test.outputs.images }}
           SCENARIO: ${{ inputs.scenario }}
+          OLD: ${{ matrix.old }}
           ACME: ${{ inputs.acme && 'v4-e2e.north.men' || '' }}
           CF_DNS_TOKEN: ${{ inputs.acme && secrets.CF_DNS_TOKEN || '' }}
           CF_ZONE_ID: ${{ inputs.acme && vars.CF_ZONE_ID || '' }}
@@ -192,7 +202,8 @@ jobs:
           printf '%s' "$IMAGES" | base64 -d > "$RUNNER_TEMP/images.env"
           set -- --project bwgc-e2e --zone us-east1-b --account "$SA" --images "$RUNNER_TEMP/images.env" \
             --instance-sa "v4-gce-inst@bwgc-e2e.iam.gserviceaccount.com" --countries-sa "v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com"
-          [ "$SCENARIO" = both ] || set -- "$@" --only "$SCENARIO"
+          if [ -n "$OLD" ]; then set -- "$@" --only migrate --old "$OLD"
+          elif [ "$SCENARIO" != both ]; then set -- "$@" --only "$SCENARIO"; fi
           [ -z "$ACME" ] || set -- "$@" --acme "$ACME" --acme-email "e2e@north.men"
           v4/tests/gce/v4-gce-test.sh "$@"
 
@@ -200,7 +211,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: v4-gce-logs
+          name: v4-gce-logs${{ matrix.old && format('-{0}', matrix.old) || '' }}
           path: v4-gce-logs-*
           if-no-files-found: ignore
           retention-days: 7
