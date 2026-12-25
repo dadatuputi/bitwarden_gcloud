@@ -26,6 +26,14 @@ on:
         description: Migrate scenario from earlier installs instead (all, or one name from OLD_KINDS in v4/tests/gce/v4-gce-test.sh)
         type: string
         default: ""
+      vm_unsigned:
+        description: Push the vm_image build without signing it, to check the test VM refuses it
+        type: boolean
+        default: false
+      peek:
+        description: Instead of testing, show the status and update log of this test VM (bwgctest-v4-ID-week)
+        type: string
+        default: ""
       week:
         description: With old=v3.3.0, acme and vm_image, keep the upgraded vault on a real certificate for the week-long test
         type: boolean
@@ -151,12 +159,14 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.vm_image != '' && github.ref != 'refs/heads/master'
         env:
           NAME: ${{ inputs.vm_image }}
+          UNSIGNED: ${{ inputs.vm_unsigned }}
         run: |
           set -eu
           printf '%s' "$NAME" | grep -Eqx 'ttl\.sh/bwgc-v4-vm-[a-z0-9]{16,}' || { echo "vm_image must be ttl.sh/bwgc-v4-vm-<16+ lowercase letters or digits>" >&2; exit 1; }
           docker tag bwgc-v4:test "$NAME:24h"
           docker push -q "$NAME:24h" >/dev/null
           ref=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$NAME:24h" | grep -m1 "^$NAME@sha256:")
+          if [ "$UNSIGNED" = true ]; then echo "VM image, unsigned: $ref" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
           cosign sign --yes "$ref" >/dev/null
           cosign verify --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/v4.yml@${GITHUB_REF}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref" >/dev/null
@@ -209,6 +219,7 @@ jobs:
           CF_ZONE_ID: ${{ inputs.acme && vars.CF_ZONE_ID || '' }}
           SA: ${{ vars.V4_GCE_SA }}
           CLEANUP: ${{ inputs.cleanup }}
+          PEEK: ${{ inputs.peek }}
           WEEK: ${{ inputs.week && needs.test.outputs.vm || '' }}
         run: |
           set -eu
@@ -217,6 +228,13 @@ jobs:
               --countries-sa "v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com" ${ACME:+--acme "$ACME" --acme-email e2e@north.men} --cleanup-only "$id"
           done
           [ -z "$CLEANUP" ] || exit 0
+          if [ -n "$PEEK" ]; then
+            printf '%s' "$PEEK" | grep -Eqx 'bwgctest-v4-[a-z0-9]+-week' || { echo "peek takes bwgctest-v4-ID-week" >&2; exit 1; }
+            v4/bwgc.sh status --project bwgc-e2e --zone us-east1-b --account "$SA" --instance "$PEEK"
+            gcloud --project bwgc-e2e --account "$SA" --quiet compute ssh "$PEEK" --zone us-east1-b --tunnel-through-iap \
+              --command 'sudo journalctl --no-pager -o short-iso -b -5 2>/dev/null | grep -E "bwgc: |Reboot|reboot|Started vaultwarden|Started bwgc\." | tail -200; sudo journalctl --list-boots --no-pager' -- -o LogLevel=ERROR
+            exit 0
+          fi
           printf '%s' "$IMAGES" | base64 -d > "$RUNNER_TEMP/images.env"
           set -- --project bwgc-e2e --zone us-east1-b --account "$SA" --images "$RUNNER_TEMP/images.env" \
             --instance-sa "v4-gce-inst@bwgc-e2e.iam.gserviceaccount.com" --countries-sa "v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com"
