@@ -1,4 +1,3 @@
-# Major-version bump PRs for watchtower; the other images follow floating tags.
 version: 2
 updates:
   - package-ecosystem: docker-compose
@@ -9,3 +8,17 @@ updates:
       - dependency-name: nickfedor/watchtower
     cooldown:
       default-days: 3
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      bwgc-workflows:
+        patterns: ["dadatuputi/bwgc_workflows*"]
+      actions:
+        patterns: ["*"]
+    cooldown:
+      default-days: 3
+      exclude:
+        - "dadatuputi/bwgc_workflows*"

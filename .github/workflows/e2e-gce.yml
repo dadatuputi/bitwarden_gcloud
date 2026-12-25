@@ -81,6 +81,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Workload Identity Federation: no key is stored anywhere.
       - name: Authenticate to Google Cloud
@@ -138,13 +140,15 @@ jobs:
           LEGACY_FAMILY: ${{ inputs.legacy_family }}
           TARGET_FAMILY: ${{ inputs.target_family }}
           KEEP: ${{ inputs.keep == true && '--keep' || '' }}
+          GCP_PROJECT: ${{ vars.GCP_PROJECT }}
+          REF_SHA: ${{ github.sha }}
         run: |
           # shellcheck disable=SC2086
           ./tests/e2e/gce-smoke.sh $E2E_IMAGE_ARGS \
-            --project "${{ vars.GCP_PROJECT }}" \
+            --project "$GCP_PROJECT" \
             --zone "$E2E_ZONE" \
             --id "$E2E_ID" \
-            --ref "${{ github.sha }}" \
+            --ref "$REF_SHA" \
             ${LEGACY_FAMILY:+--legacy-family "$LEGACY_FAMILY"} \
             ${TARGET_FAMILY:+--target-family "$TARGET_FAMILY"} \
             $KEEP
@@ -157,9 +161,10 @@ jobs:
         if: always() && inputs.keep != true
         env:
           E2E_ZONE: ${{ inputs.zone || 'us-central1-a' }}
+          GCP_PROJECT: ${{ vars.GCP_PROJECT }}
         run: |
           ./tests/e2e/gce-smoke.sh \
-            --project "${{ vars.GCP_PROJECT }}" \
+            --project "$GCP_PROJECT" \
             --zone "$E2E_ZONE" \
             --cleanup-only --id "$E2E_ID"
 
@@ -168,9 +173,10 @@ jobs:
         if: always()
         env:
           E2E_ZONE: ${{ inputs.zone || 'us-central1-a' }}
+          GCP_PROJECT: ${{ vars.GCP_PROJECT }}
         run: |
           ./tests/e2e/gce-smoke.sh \
-            --project "${{ vars.GCP_PROJECT }}" \
+            --project "$GCP_PROJECT" \
             --zone "$E2E_ZONE" \
             --sweep
 
