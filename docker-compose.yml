@@ -20,6 +20,7 @@ services:
     depends_on:
     - proxy
     <<: *default-logging
+    security_opt: [no-new-privileges:true]
     volumes:
     - ${PWD}/bitwarden:/data
     environment:
@@ -63,6 +64,7 @@ services:
     depends_on:
     - bitwarden
     <<: *default-logging
+    security_opt: [no-new-privileges:true]
     volumes:
       - ${PWD}/.env:/.env:ro
       - ${PWD}/bitwarden:/data
@@ -106,6 +108,7 @@ services:
     mem_limit: 128m
     pids_limit: 100
     <<: *default-logging
+    security_opt: [no-new-privileges:true]
     volumes:
     - ${PWD}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
     - ${PWD}/caddy/data:/data
@@ -130,6 +133,7 @@ services:
     mem_limit: 64m
     pids_limit: 50
     <<: *default-logging
+    security_opt: [no-new-privileges:true]
     depends_on:
     - bitwarden
     volumes:
@@ -172,6 +176,7 @@ services:
     mem_limit: 128m
     pids_limit: 100
     <<: *default-logging
+    security_opt: [no-new-privileges:true]
     depends_on:
     - bitwarden
     volumes:
@@ -200,6 +205,7 @@ services:
     mem_limit: 128m
     pids_limit: 100
     <<: *default-logging
+    security_opt: [no-new-privileges:true]
     depends_on:
     - bitwarden
     network_mode: "host"
@@ -235,6 +241,7 @@ services:
     mem_limit: 96m
     pids_limit: 100
     <<: *default-logging
+    security_opt: [no-new-privileges:true]
     depends_on:
     - bitwarden
     volumes:
