@@ -11,9 +11,14 @@ while :; do
 	[ -n "$h" ] || { sleep 10; continue; }
 	etag=$h
 	f=$(mktemp "${BWGC_RUN:-/run}/bwgc-watch.XXXXXX")
-	if read_settings "$f" && [ "$(cksum < "$f")" != "$(cat "$USE.seen" 2>/dev/null)" ] \
-		&& systemctl -q is-active vaultwarden.service; then
-		log "vault-settings changed; restarting Vaultwarden"
+	why=
+	if read_settings "$f" && [ "$(cksum < "$f")" != "$(cat "$USE.seen" 2>/dev/null)" ]; then
+		why="vault-settings changed"
+	elif d=$(cat "$STATE/settings.dns" 2>/dev/null) && points_here "$d"; then
+		why="$d now points here"
+	fi
+	if [ -n "$why" ] && systemctl -q is-active vaultwarden.service; then
+		log "$why; restarting Vaultwarden"
 		(lock; systemctl restart vaultwarden.service)
 		if [ "$(caddy_env | grep -v '=$')" != "$(cat "${BWGC_RUN:-/run}/bwgc-bwgc.env" 2>/dev/null)" ]; then
 			log "the domain, e-mail or ACME CA changed; restarting Caddy"

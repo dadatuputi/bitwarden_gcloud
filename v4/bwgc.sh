@@ -200,11 +200,11 @@ merge_settings() { # merge_settings set|unset <settings file> < KEY=value lines
 		k=${kv%%=*}
 		case "$k" in ""|*[!A-Z0-9_]*) die "not a variable name: $k" ;; esac
 		if grep -q "^$k=" "$2"; then
-			awk -v k="$k" -v kv="$kv" -v op="$1" \
-				'index($0, k "=") == 1 { if (op == "set" && !d) print kv; d = 1; next } { print }' "$2"
+			K=$k KV=$kv OP=$1 awk \
+				'index($0, ENVIRON["K"] "=") == 1 { if (ENVIRON["OP"] == "set" && !d) print ENVIRON["KV"]; d = 1; next } { print }' "$2"
 		elif [ "$1" = set ]; then
 			# below its commented example, if the template has one
-			awk -v k="$k" -v kv="$kv" '{ print } !d && $0 ~ "^# ?" k "=" { print kv; d = 1 } END { if (!d) print kv }' "$2"
+			K=$k KV=$kv awk '{ print } !d && $0 ~ "^# ?" ENVIRON["K"] "=" { print ENVIRON["KV"]; d = 1 } END { if (!d) print ENVIRON["KV"] }' "$2"
 		else
 			cat "$2"
 		fi > "$2.tmp"
@@ -1105,7 +1105,8 @@ echo \"cos:     \$(sed -n s/^BUILD_ID=//p /etc/os-release)\""'
 
 ENV_WAIT='
 . /var/lib/bwgc/lib.sh
-[ -z "$RESTART" ] || (lock; systemctl restart vaultwarden.service)
+if [ -z "$WANT" ]; then f=$(mktemp); read_settings "$f" && WANT=$(cksum < "$f"); rm -f "$f"; fi
+[ -z "$RESTART" ] || { rm -f "$STATE/settings.rejected"; (lock; systemctl restart vaultwarden.service); }
 i=0
 while [ $i -lt 40 ]; do
 	if [ "$(cat "$USE.seen" 2>/dev/null)" = "$WANT" ]; then
@@ -1164,7 +1165,8 @@ cmd_env() {
 		gc compute instances add-metadata "$INSTANCE" --zone "$ZONE" --metadata-from-file "vault-settings=$VS" >/dev/null
 		echo "updated vault-settings on $INSTANCE"
 	fi
-	want=$(cksum < "$VS"); rm -f "$VS"
+	# Unchanged settings: the vault compares with what it reads itself.
+	want=; [ -z "$plain" ] || want=$(cksum < "$VS"); rm -f "$VS"
 	printf 'WANT=%s\nRESTART=%s\n%s' "$(sq "$want")" "$(sq "$secret")" "$ENV_WAIT" | vm "$INSTANCE" 'sudo sh -s'
 }
 

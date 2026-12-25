@@ -80,9 +80,14 @@ case "$*" in
 	if [ -e "$FB/md-down" ]; then printf 000; exit 7
 	elif [ -e "$FB/vs" ]; then cat "$FB/vs" > "$o"; printf 200
 	else printf 'not found' > "$o"; printf 404; fi ;;
+*access-configs/0/external-ip*) [ -e "$FB/extip" ] && cat "$FB/extip" || exit 22 ;;
 *metadata*) exit 22 ;;
 *) exit 7 ;;
 esac
+EOF
+cat > "$T/bin/getent" <<'EOF'
+#!/bin/sh
+[ -e "$FB/dns-$2" ] && printf '%s STREAM %s\n' "$(cat "$FB/dns-$2")" "$2"
 EOF
 cat > "$T/bin/find" <<'EOF'
 #!/bin/sh
@@ -162,6 +167,9 @@ echo bad > "$FB/health"; cp "$U" "$T/u0"; echo LOG_LEVEL=x >> "$U"
 check "  and not while it is unhealthy" 'host run.sh started vaultwarden && cmp -s "$T/u0" "$MNT/state/settings.good"'
 echo ok > "$FB/health"; cp "$T/u0" "$U"
 sed -i 's/^DOMAIN=.*/DOMAIN=new.example.com/; s/^LOG_LEVEL=.*/LOG_LEVEL=info/' "$FB/vs"
+echo 203.0.113.9 > "$FB/extip"; echo 198.51.100.1 > "$FB/dns-new.example.com"
+check "a new domain whose A record points elsewhere is held back" 'host run.sh pre vaultwarden && cmp -s "$U" "$T/u0" && grep -q "does not point at this vault" "$MNT/state/settings.problem" && [ "$(cat "$MNT/state/settings.dns")" = new.example.com ]'
+echo 203.0.113.9 > "$FB/dns-new.example.com"
 check "a new domain reaches both containers" 'host run.sh pre vaultwarden && host run.sh start vaultwarden && grep -qx DOMAIN=https://new.example.com "$FB/envfile" && host run.sh start bwgc && grep -qx DOMAIN=new.example.com "$FB/envfile"'
 check "  and the host's own checks" '[ "$(sh -c ". \"$T/lib/lib.sh\"; echo \$DOMAIN")" = new.example.com ]'
 cp "$FB/vs" "$T/vs-good"; host run.sh started vaultwarden

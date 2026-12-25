@@ -183,7 +183,7 @@ fetch_secrets() {
 # (exit 12), leave the last good ones in use and a problem for the weekly check.
 # DOMAIN, EMAIL and ACME_CA there override the install's; the rest is Vaultwarden's.
 USE=${BWGC_RUN:-/run}/bwgc-settings.env
-REFUSED="Vaultwarden would not start with them; journalctl -u vaultwarden says why"
+REFUSED="Vaultwarden would not start with these settings and its secrets; journalctl -u vaultwarden says why"
 setting() { # setting <KEY>: from the settings in use, else from the install
 	v=$(sed -n "s/^$1=//p" "$USE" 2>/dev/null | tail -1)
 	[ -n "$v" ] || eval "v=\${INSTALL_$1:-}"
@@ -200,12 +200,20 @@ settings_problems() { # stdin: settings. Prints each problem, never a value; fai
 	{ k = $0; sub(/=.*/, "", k); v = substr($0, length(k) + 2) }
 	k ~ /(TOKEN|PASSWORD|KEY|SECRET)$/ || k == "DATABASE_URL" { print "line " NR ": " k " belongs in Secret Manager"; bad = 1; next }
 	k ~ /^(ROCKET_.*|IP_HEADER|DATA_FOLDER|.*_FILE)$/ { print "line " NR ": " k " is set by bwgc"; bad = 1; next }
+	k == "DISABLE_ADMIN_TOKEN" && v ~ /^(true|1)$/ { print "line " NR ": DISABLE_ADMIN_TOKEN would open the admin page to anyone"; bad = 1; next }
 	v ~ /^["\047]/ { print "line " NR ": " k " has quotes, which would become part of the value"; bad = 1; next }
 	k == "DOMAIN" && v != "" && v !~ /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/ { print "line " NR ": DOMAIN is a host name such as vault.example.com"; bad = 1 }
 	k == "EMAIL" && v != "" && v !~ /^[^ @]+@[^ @]+$/ && v != "internal" { print "line " NR ": EMAIL is an address or internal"; bad = 1 }
 	k == "ACME_CA" && v != "" && v !~ /^https:\/\/[^ ]+$/ { print "line " NR ": ACME_CA is an https:// address"; bad = 1 }
 	seen[k]++ { print "line " NR ": " k " is set twice"; bad = 1 }
 	END { exit bad }'
+}
+points_here() { # points_here <name>: its A record is this instance's address (yes if either can't be read)
+	command -v getent >/dev/null || return 0
+	ip=$(curl -sf --max-time 10 -H 'Metadata-Flavor: Google' \
+		http://169.254.169.254/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip) || return 0
+	[ -n "$ip" ] || return 0
+	getent ahostsv4 "$1" | awk '{print $1}' | grep -qxF "$ip"
 }
 read_settings() { # read_settings <file>: empty when the key is unset; fails if unreachable
 	code=$(curl -s --max-time 10 -H 'Metadata-Flavor: Google' -o "$1" -w '%{http_code}' \
@@ -227,11 +235,18 @@ apply_settings() {
 	sum=$(cksum < "$cand")
 	echo "$sum" > "$USE.seen"
 	if p=$(settings_problems < "$cand"); then
-		if [ "$sum" != "$(cat "$STATE/settings.rejected" 2>/dev/null)" ]; then
+		nd=$(sed -n 's/^DOMAIN=//p' "$cand" | tail -1); [ -n "$nd" ] || nd=$INSTALL_DOMAIN
+		od=$(sed -n 's/^DOMAIN=//p' "$STATE/settings.good" 2>/dev/null | tail -1); [ -n "$od" ] || od=$INSTALL_DOMAIN
+		rm -f "$STATE/settings.dns"
+		if [ "$sum" = "$(cat "$STATE/settings.rejected" 2>/dev/null)" ]; then
+			p=$REFUSED
+		elif [ "$nd" != "$od" ] && ! points_here "$nd"; then
+			echo "$nd" > "$STATE/settings.dns"
+			p="DOMAIN's A record does not point at this vault's address yet; the vault switches within an hour of it doing so"
+		else
 			mv "$cand" "$USE"; rm -f "$STATE/settings.problem"
 			exit 0
 		fi
-		p=$REFUSED
 	fi
 	rm -f "$cand"
 	printf '%s\n' "$p" > "$STATE/settings.problem"
