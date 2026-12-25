@@ -21,6 +21,11 @@
 #   --old KIND        the migrate scenario starts from an earlier install
 #                     instead of master on a data disk; KIND is one of the
 #                     names in OLD_KINDS below, newest first
+#   --week VMIMAGE    with --old v3.3.0 and --acme: v3 gets a production
+#                     certificate, and after the rollback v3 is upgraded again
+#                     onto an older Vaultwarden and VMIMAGE (NAME@sha256:...,
+#                     following NAME:24h, re-pushed daily); v3 is deleted and
+#                     the rest kept
 #   --cleanup-only ID delete what the run with that id created
 #
 # Every resource is named bwgctest-v4-<id>... and labelled bwgctest=<id>, and
@@ -38,7 +43,7 @@ V4=$ROOT/v4
 REPO=dadatuputi/bitwarden_gcloud
 BRANCH=v4
 VW_OLD=ghcr.io/dani-garcia/vaultwarden@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191
-PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' CB_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL='' OLD=''
+PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' CB_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL='' OLD='' WEEK=''
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -53,6 +58,7 @@ while [ $# -gt 0 ]; do
 	--acme) ACME=$2; shift 2 ;;
 	--acme-email) ACME_EMAIL=$2; shift 2 ;;
 	--old) OLD=$2; shift 2 ;;
+	--week) WEEK=$2; shift 2 ;;
 	--cleanup-only) CLEAN_ID=$2; shift 2 ;;
 	-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -63,6 +69,8 @@ done
 case "$ZONE" in us-central1-*) echo "pick a zone outside us-central1; the production vault lives there" >&2; exit 2 ;; esac
 [ -z "$ACME" ] || [ -n "$ACME_EMAIL" ] || { echo "--acme needs --acme-email" >&2; exit 2; }
 case "$ONLY" in ""|fresh|migrate) ;; *) echo "--only takes fresh or migrate" >&2; exit 2 ;; esac
+case "$WEEK" in ""|ttl.sh/bwgc-v4-vm-*@sha256:*) ;; *) echo "--week takes ttl.sh/bwgc-v4-vm-NAME@sha256:DIGEST" >&2; exit 2 ;; esac
+[ -z "$WEEK" ] || { [ "$OLD" = v3.3.0 ] && [ -n "$ACME" ]; } || { echo "--week needs --old v3.3.0 and --acme" >&2; exit 2; }
 REGION=${ZONE%-*}
 # kind: ref, the Vaultwarden image it starts on (- keeps the file's), data
 # disk (1: utilities/migrate-to-data-disk.sh first), tunnel overlay
@@ -314,6 +322,7 @@ STAGING=https://acme-staging-v02.api.letsencrypt.org/directory
 resolves_to() { [ "$(dig +short A "$1" @1.1.1.1 | tail -1)" = "$2" ]; }
 issuer_of() { openssl s_client -connect "$2:443" -servername "$1" </dev/null 2>/dev/null | openssl x509 -noout -issuer 2>/dev/null; }
 staging_cert() { issuer_of "$1" "$2" | grep -q STAGING; }
+real_cert() { issuer_of "$1" "$2" | grep "Let's Encrypt" | grep -vq STAGING; }
 
 # =================================================================================
 fresh() {
@@ -569,6 +578,7 @@ EOF
 # =================================================================================
 migrate() {
 	V3=$P-v3 M4=$P-mig D3=$P-v3data DOMAIN=vault-$ID.e2e.invalid
+	[ -z "$WEEK" ] || DOMAIN=$ACME
 	say "v3 install: $V3"
 	family=$(g compute images list --project cos-cloud --filter='family~^cos-[0-9]+-lts$' --format='value(family)' | sort -t- -k2 -n | tail -1)
 	myip=$(curl -s --max-time 10 https://checkip.amazonaws.com | tr -d '\n')
@@ -582,6 +592,12 @@ migrate() {
 	must "ssh to the v3 instance" wait_for "ssh" 300 sshok
 	SMTP_PW='pa ss"w$rd#1'	# as in v3-env.sh
 	sh "$V4/tests/v3-env.sh" "$DOMAIN" > "$WORK/v3.env"
+	if [ -n "$WEEK" ]; then
+		sed -i "s/^EMAIL=.*/EMAIL=$ACME_EMAIL/" "$WORK/v3.env"
+		must "v3 open on 80 and 443" g compute firewall-rules create "$P-v3-web" --allow tcp:80,tcp:443 --target-tags "$P-v3" --format=none
+		must "A record $DOMAIN -> $(ip_of "$V3")" dns_set "$(ip_of "$V3")"
+		wait_for "$DOMAIN to resolve to the v3 instance" 1200 resolves_to "$DOMAIN" "$(ip_of "$V3")" || fail "DNS record for $DOMAIN"
+	fi
 	on3 "$V3" "git clone -q https://github.com/$REPO ~/bitwarden_gcloud${V3_REF:+ && git -C ~/bitwarden_gcloud checkout -q $V3_REF}" >/dev/null
 	if [ "$V3_TUNNEL" = 1 ]; then
 		printf 'COMPOSE_FILE=docker-compose.yml:docker-compose.tunnel.yml\nTUNNEL_TOKEN=not-a-real-token\n' >> "$WORK/v3.env"
@@ -636,6 +652,10 @@ EOF
 		DATA3=$(v3data)
 	fi
 	IP3=$(ip_of "$V3")
+	if [ -n "$WEEK" ]; then
+		if wait_for "a Let's Encrypt certificate on v3" 1200 real_cert "$DOMAIN" "$IP3"; then pass "v3 serves a Let's Encrypt certificate: $(issuer_of "$DOMAIN" "$IP3")"
+		else fail "v3 serves a Let's Encrypt certificate" "$(issuer_of "$DOMAIN" "$IP3")"; fi
+	fi
 
 	[ "$V3_TUNNEL" = 0 ] || COMMON="$COMMON --drop-tunnel"
 	say "A migration that fails after v3 is stopped puts v3 back"
@@ -675,6 +695,7 @@ EOF
 	expect "$(on4 "$M4" 'sudo docker exec vaultwarden cat /run/secrets/SMTP_PASSWORD')" "$V3_PW" "migrated: vaultwarden reads the same password from its file"
 	expect "$(grep '^DOMAIN=' "$WORK/vs-m4")" "DOMAIN=$DOMAIN" "migrated: the domain carried over into vault-settings"
 	expect "$(grep -c '^SMTP_HOST=.' "$WORK/vs-m4")" 1 "migrated: the mail settings too"
+	[ -z "$WEEK" ] || try "migrated: v4 serves v3's Let's Encrypt certificate" real_cert "$DOMAIN" "$IP3" || true
 
 	say "Rollback to v3"
 	try "a country block on the migrated vault (AQ)" B countries --instance "$M4" AQ || true
@@ -686,6 +707,26 @@ EOF
 	must "v3 vault up again" wait_for "the v3 vault" 420 v3alive
 	expect_in "$(prelogin3 "$E3")" 634567 "rolled back: the account is there"
 	expect "$(on3 "$V3" "sudo cat $DATA3/attachments/v4test/marker")" "$ID" "rolled back: the attachment is there"
+	[ -z "$WEEK" ] || week
+}
+
+# The upgraded vault that stays up for a week to watch unattended updates.
+week() {
+	W4=$P-week
+	say "Week-long vault: $W4"
+	[ "$FAILED" -eq 0 ] || { echo "not starting the week: $FAILED checks failed"; return 0; }
+	g compute instances delete "$M4" --zone "$ZONE" --quiet >/dev/null 2>&1 || true
+	# shellcheck disable=SC2086
+	must "bwgc.sh migrate onto an older Vaultwarden" B migrate --instance "$V3" --name "$W4" $COMMON \
+		--image "${WEEK%@*}:24h" --image-digest "$WEEK" --vaultwarden-digest "$VW_OLD" --vaultwarden-delay-days 3
+	must "the week's vault serves" wait_for "the vault" 300 alive4 "$IP3"
+	try "  with v3's Let's Encrypt certificate" real_cert "$DOMAIN" "$IP3" || true
+	out=$(printf '%s\n' "$PRELOGIN" | on4 "$W4" "sudo docker exec -i vaultwarden sh -s $E3 http://localhost:8080")
+	expect_in "$out" 634567 "  and the v3 account"
+	expect "$(on4 "$W4" 'sudo cat /mnt/disks/bwgc/state/vaultwarden.digest')" "$VW_OLD" "  on the older Vaultwarden"
+	must "the stopped v3 server is deleted" g compute instances delete "$V3" --zone "$ZONE" --quiet
+	g compute firewall-rules delete "$P-v3-web" "$P-v3-ssh" --quiet >/dev/null 2>&1 || true
+	[ "$FAILED" -gt 0 ] || KEEP=1
 }
 
 case "$ONLY" in

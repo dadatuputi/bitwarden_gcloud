@@ -26,6 +26,10 @@ on:
         description: Migrate scenario from earlier installs instead (all, or one name from OLD_KINDS in v4/tests/gce/v4-gce-test.sh)
         type: string
         default: ""
+      week:
+        description: With old=v3.3.0, acme and vm_image, keep the upgraded vault on a real certificate for the week-long test
+        type: boolean
+        default: false
       cleanup:
         description: Instead of testing, delete what these runs left in bwgc-e2e (their ids, space-separated)
         type: string
@@ -56,6 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       images: ${{ steps.images.outputs.images }}
+      vm: ${{ steps.vm.outputs.vm }}
     permissions:
       contents: read
       id-token: write
@@ -142,6 +147,7 @@ jobs:
       # again for a newer one. Anyone can push to ttl.sh: the VM's signature
       # check is what refuses a stranger's image.
       - name: Push and sign the test VM image
+        id: vm
         if: github.event_name == 'workflow_dispatch' && inputs.vm_image != '' && github.ref != 'refs/heads/master'
         env:
           NAME: ${{ inputs.vm_image }}
@@ -155,6 +161,7 @@ jobs:
           cosign verify --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/v4.yml@${GITHUB_REF}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref" >/dev/null
           echo "VM image: $ref" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "vm=$ref" >> "$GITHUB_OUTPUT"
 
   # The Google Cloud test, in the bwgc-e2e project only, on dispatch from the
   # v4 branch. The service account and its identity pool accept nothing else.
@@ -202,11 +209,12 @@ jobs:
           CF_ZONE_ID: ${{ inputs.acme && vars.CF_ZONE_ID || '' }}
           SA: ${{ vars.V4_GCE_SA }}
           CLEANUP: ${{ inputs.cleanup }}
+          WEEK: ${{ inputs.week && needs.test.outputs.vm || '' }}
         run: |
           set -eu
           for id in $CLEANUP; do
             v4/tests/gce/v4-gce-test.sh --project bwgc-e2e --zone us-east1-b --account "$SA" \
-              --countries-sa "v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com" --cleanup-only "$id"
+              --countries-sa "v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com" ${ACME:+--acme "$ACME" --acme-email e2e@north.men} --cleanup-only "$id"
           done
           [ -z "$CLEANUP" ] || exit 0
           printf '%s' "$IMAGES" | base64 -d > "$RUNNER_TEMP/images.env"
@@ -215,6 +223,7 @@ jobs:
           if [ -n "$OLD" ]; then set -- "$@" --only migrate --old "$OLD"
           elif [ "$SCENARIO" != both ]; then set -- "$@" --only "$SCENARIO"; fi
           [ -z "$ACME" ] || set -- "$@" --acme "$ACME" --acme-email "e2e@north.men"
+          [ -z "$WEEK" ] || set -- "$@" --week "$WEEK"
           v4/tests/gce/v4-gce-test.sh "$@"
 
       - name: Instance logs
