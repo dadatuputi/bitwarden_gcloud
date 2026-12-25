@@ -178,10 +178,75 @@ fetch_secrets() {
 	mv "$new" "$SECRETS"; rm_secrets "$SECRETS.old"; rm -f "$fails"
 }
 
+# The vault's settings are the instance's vault-settings metadata, read at each
+# start of Vaultwarden. Settings with a wrong line, or that Vaultwarden refuses
+# (exit 12), leave the last good ones in use and a problem for the weekly check.
+# DOMAIN, EMAIL and ACME_CA there override the install's; the rest is Vaultwarden's.
+USE=${BWGC_RUN:-/run}/bwgc-settings.env
+REFUSED="Vaultwarden would not start with them; journalctl -u vaultwarden says why"
+setting() { # setting <KEY>: from the settings in use, else from the install
+	v=$(sed -n "s/^$1=//p" "$USE" 2>/dev/null | tail -1)
+	[ -n "$v" ] || eval "v=\${INSTALL_$1:-}"
+	printf '%s' "$v"
+}
+INSTALL_DOMAIN=$DOMAIN INSTALL_EMAIL=$EMAIL INSTALL_ACME_CA=${ACME_CA:-}
+if [ -f "$USE" ]; then
+	DOMAIN=$(setting DOMAIN); EMAIL=$(setting EMAIL); ACME_CA=$(setting ACME_CA)
+fi
+settings_problems() { # stdin: settings. Prints each problem, never a value; fails if any
+	awk '
+	/^[ \t]*(#|$)/ { next }
+	!/^[A-Z][A-Z0-9_]*=/ { print "line " NR ": not KEY=value"; bad = 1; next }
+	{ k = $0; sub(/=.*/, "", k); v = substr($0, length(k) + 2) }
+	k ~ /(TOKEN|PASSWORD|KEY|SECRET)$/ || k == "DATABASE_URL" { print "line " NR ": " k " belongs in Secret Manager"; bad = 1; next }
+	k ~ /^(ROCKET_.*|IP_HEADER|DATA_FOLDER|.*_FILE)$/ { print "line " NR ": " k " is set by bwgc"; bad = 1; next }
+	v ~ /^["\047]/ { print "line " NR ": " k " has quotes, which would become part of the value"; bad = 1; next }
+	k == "DOMAIN" && v !~ /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/ { print "line " NR ": DOMAIN is a host name such as vault.example.com"; bad = 1 }
+	k == "EMAIL" && v !~ /^[^ @]+@[^ @]+$/ && v != "internal" { print "line " NR ": EMAIL is an address or internal"; bad = 1 }
+	k == "ACME_CA" && v !~ /^https:\/\/[^ ]+$/ { print "line " NR ": ACME_CA is an https:// address"; bad = 1 }
+	seen[k]++ { print "line " NR ": " k " is set twice"; bad = 1 }
+	END { exit bad }'
+}
+read_settings() { # read_settings <file>: empty when the key is unset; fails if unreachable
+	code=$(curl -s --max-time 10 -H 'Metadata-Flavor: Google' -o "$1" -w '%{http_code}' \
+		http://169.254.169.254/computeMetadata/v1/instance/attributes/vault-settings) || code=000
+	case "$code" in 200) ;; 404) : > "$1" ;; *) return 1 ;; esac
+}
+apply_settings() {
+	(
+	umask 077
+	exec 7> "$USE.lock"; flock 7
+	cand=$USE.new
+	if ! read_settings "$cand"; then
+		rm -f "$cand"
+		[ ! -f "$USE" ] || { log "metadata server unreachable; keeping the settings in use"; exit 0; }
+		[ -f "$STATE/settings.good" ] || die "could not read vault-settings; systemd tries again"
+		cp "$STATE/settings.good" "$USE"; log "metadata server unreachable; using the last good settings"
+		exit 0
+	fi
+	sum=$(cksum < "$cand")
+	echo "$sum" > "$USE.seen"
+	if p=$(settings_problems < "$cand"); then
+		if [ "$sum" != "$(cat "$STATE/settings.rejected" 2>/dev/null)" ]; then
+			mv "$cand" "$USE"; rm -f "$STATE/settings.problem"
+			exit 0
+		fi
+		p=$REFUSED
+	fi
+	rm -f "$cand"
+	printf '%s\n' "$p" > "$STATE/settings.problem"
+	log "vault-settings not applied: $(printf '%s' "$p" | paste -sd ';' -)"
+	if [ -f "$STATE/settings.good" ]; then cp "$STATE/settings.good" "$USE"; log "using the last good settings"
+	else : > "$USE"; log "using the install's domain and Vaultwarden's defaults"; fi
+	)
+}
+caddy_env() { printf 'DOMAIN=%s\nEMAIL=%s\nACME_CA=%s\n' "$(setting DOMAIN)" "$(setting EMAIL)" "$(setting ACME_CA)"; }
+
 # The mail settings and the sign-up setting, not the vault's other secrets;
 # the password stays a file, mounted by secret_mount.
 mail_env() { # mail_env <file>
-	grep -E '^(SMTP_[A-Z_]+|ALERT_EMAIL|SIGNUPS_ALLOWED)=' "$MOUNT/vaultwarden.env" | grep -v '^SMTP_PASSWORD=' > "$1" || true
+	src=$USE; [ -f "$src" ] || src=$STATE/settings.good
+	grep -E '^(SMTP_[A-Z_]+|ALERT_EMAIL|SIGNUPS_ALLOWED)=' "$src" 2>/dev/null > "$1" || true
 	[ ! -f "$SECRETS/SMTP_PASSWORD" ] || echo "SMTP_PASSWORD_FILE=/run/secrets/SMTP_PASSWORD" >> "$1"
 }
 secret_mount() { [ ! -f "$SECRETS/SMTP_PASSWORD" ] || echo "-v $SECRETS/SMTP_PASSWORD:/run/secrets/SMTP_PASSWORD:ro"; }

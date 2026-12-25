@@ -31,7 +31,8 @@ It:
 1. takes a backup on the v3 instance and downloads it to `./bwgc-backups/`
 2. carries over your domain, email, SMTP, admin token, push and other Vaultwarden settings,
    the backup alert address, and v3's `COUNTRIES` block as VPC firewall rules. Passwords and
-   tokens go to Secret Manager, not the disk
+   tokens go to Secret Manager, not the disk; the rest goes to the `vault-settings` metadata,
+   which you can edit in the Cloud console afterwards
 3. stops v3, reserves its address if it was ephemeral, moves the data disk and the address to a
    new instance, `bitwarden-v4` (or `--name`), and waits until the vault answers
 4. on any failure, gives the disk and address back to v3 and starts it

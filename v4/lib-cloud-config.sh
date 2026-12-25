@@ -55,6 +55,8 @@ RestartSec=10
 TimeoutStartSec=600
 ExecStartPre=/bin/sh /var/lib/bwgc/run.sh pre $1
 ExecStart=/bin/sh /var/lib/bwgc/run.sh start $1
+ExecStartPost=/bin/sh /var/lib/bwgc/run.sh started $1
+ExecStopPost=/bin/sh /var/lib/bwgc/run.sh post $1
 ExecStop=/usr/bin/docker stop -t 30 $1
 EOF
 }
@@ -77,7 +79,7 @@ $(mount_bootcmd | indent '  ')
 write_files:
 EOF
 	emit_file /var/lib/bwgc/config 0600 emit_config
-	for f in lib run update backup check firewall cos-update-reboot; do
+	for f in lib run update backup check firewall cos-update-reboot settings-watch; do
 		emit_file "/var/lib/bwgc/$f.sh" 0644 cat "$V4_DIR/host/$f.sh"
 	done
 	emit_file /etc/systemd/system/bwgc-firewall.service 0644 unit_service \
@@ -85,6 +87,9 @@ EOF
 		RemainAfterExit=yes "ExecStart=/bin/sh /var/lib/bwgc/firewall.sh"
 	emit_file /etc/systemd/system/vaultwarden.service 0644 container_unit vaultwarden "Vaultwarden"
 	emit_file /etc/systemd/system/bwgc.service 0644 container_unit bwgc "bwgc front end (Caddy)"
+	emit_file /etc/systemd/system/bwgc-settings-watch.service 0644 unit_service \
+		"Apply changes to the vault-settings metadata" vaultwarden.service simple \
+		"ExecStart=/bin/sh /var/lib/bwgc/settings-watch.sh" Restart=always RestartSec=30
 	emit_file /etc/systemd/system/bwgc-update.service 0644 unit_service \
 		"Update the bwgc and Vaultwarden images" "vaultwarden.service bwgc.service" oneshot \
 		"ExecStart=/bin/sh /var/lib/bwgc/update.sh"
@@ -110,7 +115,7 @@ EOF
 runcmd:
 - systemctl daemon-reload
 - systemctl start bwgc-firewall.service
-- systemctl start bwgc.service vaultwarden.service
+- systemctl start bwgc.service vaultwarden.service bwgc-settings-watch.service
 - systemctl start bwgc-update.timer bwgc-backup.timer bwgc-check.timer cos-update-reboot.timer
 EOF
 }

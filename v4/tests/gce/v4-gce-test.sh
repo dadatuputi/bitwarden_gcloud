@@ -464,6 +464,41 @@ EOF
 	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
 	expect "$out" "bwgc check: all good" "then the check finds nothing wrong"
 
+	say "Settings edited in the console"
+	vsf=$WORK/vs
+	setvs() { g compute instances add-metadata "$I" --zone "$ZONE" --metadata-from-file "vault-settings=$vsf" >/dev/null; }
+	g compute instances describe "$I" --zone "$ZONE" --format='value(metadata.items.vault-settings)' > "$vsf"
+	expect "$(grep -c '^# ' "$vsf" | awk '{ print ($1 > 20) ? "hints" : $1 }')" hints "vault-settings holds the hints"
+	expect "$(grep -c '^SIGNUPS_ALLOWED=false$' "$vsf")" 1 "  and the setting bwgc.sh env changed, once"
+	envof() { on4 "$I" 'sudo docker inspect vaultwarden --format "{{range .Config.Env}}{{println .}}{{end}}"' | grep "^$1=" || true; }
+	started() { on4 "$I" "sudo docker inspect $1 --format {{.State.StartedAt}}"; }
+	bstart=$(started bwgc)
+	sed -i 's/^LOG_LEVEL=.*/LOG_LEVEL=info/' "$vsf"
+	echo "ACME_CA=https://acme-v02.api.letsencrypt.org/directory" >> "$vsf"
+	setvs
+	lvl() { [ "$(envof LOG_LEVEL)" = LOG_LEVEL=info ]; }
+	try "a console edit reaches Vaultwarden on its own" wait_for "the new setting" 120 lvl || true
+	newb() { [ "$(started bwgc)" != "$bstart" ]; }
+	try "  and a new ACME_CA restarts Caddy" wait_for "Caddy" 120 newb || true
+	try "  and the vault serves" wait_for "the vault" 180 alive4 "$IP" || true
+	cp "$vsf" "$WORK/vs.good"
+	printf 'SMTP_PASSWORD=v4-%s-typo\nnot a setting\n' "$ID" >> "$vsf"
+	setvs
+	prob() { on4 "$I" 'sudo cat /mnt/disks/bwgc/state/settings.problem' | grep -q "not KEY=value"; }
+	try "a typo saved in the console is refused" wait_for "the problem" 120 prob || true
+	expect "$(envof LOG_LEVEL)" LOG_LEVEL=info "  the vault keeps its last good settings"
+	try "  and serves" wait_for "the vault" 180 alive4 "$IP" || true
+	expect "$(on4 "$I" "sudo grep -rlsF v4-$ID-typo /mnt/disks/bwgc /run/bwgc-settings.env /run/bwgc-vaultwarden.env; echo searched")" searched "  and the refused value reaches no file"
+	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
+	expect_in "$out" "vault-settings metadata was not applied" "  and the weekly check reports it"
+	expect_in "$out" "SMTP_PASSWORD belongs in Secret Manager" "  with what is wrong"
+	cp "$WORK/vs.good" "$vsf"; setvs
+	fixed() { ! on4 "$I" 'sudo test -e /mnt/disks/bwgc/state/settings.problem'; }
+	try "the fix is applied" wait_for "the fix" 120 fixed || true
+	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
+	expect "$out" "bwgc check: all good" "  and the check finds nothing wrong"
+	expect "$(B env --instance "$I" set LOG_LEVEL=warn 2>&1 | tail -1)" "the vault runs with these settings" "bwgc.sh env waits until the vault runs with its change"
+
 	say "Country block in VPC firewall rules"
 	today=$(date -u +%F)
 	desc() { g compute firewall-rules describe "$1" --format='value(description)' 2>/dev/null || true; }
@@ -565,9 +600,15 @@ migrate() {
 	expect_in "$out" 634567 "migrated: the account is there"
 	expect "$(on4 "$M4" 'sudo cat /mnt/disks/bwgc/data/attachments/v4test/marker')" "$ID" "migrated: the attachment is there"
 	expect "$(g secrets versions access latest --secret "$P-secrets" | sed -n 's/^SMTP_PASSWORD=//p')" "$SMTP_PW" "migrated: the awkward password is in Secret Manager byte for byte"
-	expect "$(on4 "$M4" 'sudo grep -c ^SMTP_PASSWORD= /mnt/disks/bwgc/vaultwarden.env')" 0 "  and not on the disk"
+	g compute instances describe "$M4" --zone "$ZONE" --format='value(metadata.items.vault-settings)' > "$WORK/vs-m4"
+	expect "$(grep -c '^SMTP_PASSWORD=' "$WORK/vs-m4")" 0 "  and not in vault-settings"
+	expect "$(on4 "$M4" 'sudo grep -rlsF -f /dev/stdin /mnt/disks/bwgc; echo searched' <<EOF
+$SMTP_PW
+EOF
+)" searched "  or on the disk"
 	expect "$(on4 "$M4" 'sudo docker exec vaultwarden cat /run/secrets/SMTP_PASSWORD')" "$SMTP_PW" "migrated: vaultwarden reads the same password from its file"
-	expect "$(on4 "$M4" 'sudo grep ^DOMAIN= /mnt/disks/bwgc/bwgc.env')" "DOMAIN=$DOMAIN" "migrated: the domain carried over"
+	expect "$(grep '^DOMAIN=' "$WORK/vs-m4")" "DOMAIN=$DOMAIN" "migrated: the domain carried over into vault-settings"
+	expect "$(grep -c '^SMTP_HOST=.' "$WORK/vs-m4")" 1 "migrated: the mail settings too"
 
 	say "Rollback to v3"
 	try "a country block on the migrated vault (AQ)" B countries --instance "$M4" AQ || true

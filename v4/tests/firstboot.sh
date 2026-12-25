@@ -75,6 +75,11 @@ case "$*" in
 *compute.googleapis.com/compute/v1/projects/p/global/firewalls/bwgc-block-cn-1?fields=description*)
 	printf '{\n  "description": "%s"\n}\n' "$(cat "$FB/fw-rules")" ;;
 *compute.googleapis.com/compute/v1/projects/p/global/firewalls/*) exit 22 ;;
+*instance/attributes/vault-settings*)
+	o=; while [ $# -gt 0 ]; do [ "$1" != -o ] || o=$2; shift; done
+	if [ -e "$FB/md-down" ]; then printf 000; exit 7
+	elif [ -e "$FB/vs" ]; then cat "$FB/vs" > "$o"; printf 200
+	else printf 'not found' > "$o"; printf 404; fi ;;
 *metadata*) exit 22 ;;
 *) exit 7 ;;
 esac
@@ -109,6 +114,7 @@ new_disk() {
 	sed "s#^MOUNT=.*#MOUNT='$MNT'#" "$T/lib/config" > "$BWGC_CONFIG"
 	for e; do printf '%s\n' "$e" >> "$BWGC_CONFIG"; done
 	echo ok > "$FB/health"
+	sed 's/^DOMAIN=$/DOMAIN=vault.example.com/; s/^EMAIL=$/EMAIL=me@example.com/' "$V4/vault-settings.env" > "$FB/vs"
 	tag "$R:4" "$B1"; tag "$VR:latest-alpine" "$V1"
 }
 tag() { printf '%s\n' "$2" > "$FB/tag-$(printf '%s' "$1" | tr '/:' '__')"; }
@@ -129,16 +135,16 @@ check "run.sh pre vaultwarden succeeds at the same time" '[ "$s2" = 0 ]'
 check "bwgc is pinned to the install digest" '[ "$(st bwgc.digest)" = "$B1" ]'
 check "vaultwarden is pinned to the install digest" '[ "$(st vaultwarden.digest)" = "$V1" ]'
 check "the install digest of vaultwarden was verified" 'called "bwgc verify-vaultwarden $V1"'
-check "both env files exist" '[ -s "$MNT/bwgc.env" ] && [ -s "$MNT/vaultwarden.env" ]'
+check "the vault-settings metadata is in use" 'cmp -s "$FB/vs" "$BWGC_RUN/bwgc-settings.env"'
 check "run.sh start bwgc runs the pinned digest" 'host run.sh start bwgc && called "docker run --rm --name bwgc .* $B1\$"'
+check "  with the domain and e-mail from vault-settings, and no empty ACME_CA" '[ "$(cat "$FB/envfile")" = "$(printf "DOMAIN=vault.example.com\nEMAIL=me@example.com")" ]'
 check "run.sh start vaultwarden runs the pinned digest" 'host run.sh start vaultwarden && called "docker run --rm --name vaultwarden .* $V1\$"'
+check "  with Vaultwarden's settings and its https domain, not Caddy's" 'grep -qx SIGNUPS_ALLOWED=true "$FB/envfile" && grep -qx DOMAIN=https://vault.example.com "$FB/envfile" && [ "$(grep -c "^DOMAIN=" "$FB/envfile")" = 1 ] && ! grep -q "^EMAIL=" "$FB/envfile"'
 check "pre again (a restart) succeeds" 'host run.sh pre bwgc && host run.sh pre vaultwarden'
 S=$BWGC_RUN/bwgc-secrets
 check "pre vaultwarden puts each secret in its own file in memory" '[ "$(cat "$S/SMTP_PASSWORD")" = "s3 cret" ] && [ "$(cat "$S/ADMIN_TOKEN")" = t=x ] && [ "$(ls "$S" | wc -l)" = 2 ] && [ "$(/usr/bin/stat -c %a "$S" "$S/ADMIN_TOKEN" | tr "\n" " ")" = "500 400 " ] && ! grep -rq s3 "$MNT"'
 : > "$FB/calls"
 check "  and vaultwarden reads them as files, with no value on its command line" 'host run.sh start vaultwarden && called "docker run .*-e ADMIN_TOKEN_FILE=/run/secrets/ADMIN_TOKEN -e SMTP_PASSWORD_FILE=/run/secrets/SMTP_PASSWORD -v $S:/run/secrets:ro" && ! grep -q "s3 cret\|t=x" "$FB/calls"'
-echo "SMTP_PASSWORD=old" >> "$MNT/vaultwarden.env"
-check "a secret also in the env file is taken out of it, as Vaultwarden refuses both" 'host run.sh pre vaultwarden && ! grep -q "^SMTP_PASSWORD=" "$MNT/vaultwarden.env"'
 touch "$FB/sm-down"
 check "a restart while Secret Manager is out of reach uses this boot's copy" 'host run.sh pre vaultwarden && grep -q "read earlier this boot" "$T/out" && [ -f "$S/SMTP_PASSWORD" ]'
 chmod -R u+w "$S"; rm -rf "$S" "$BWGC_RUN/bwgc-secrets.fails"
@@ -148,6 +154,36 @@ rm -f "$FB/sm-down"
 check "  and it starts once Secret Manager answers" 'host run.sh pre vaultwarden && [ -f "$S/SMTP_PASSWORD" ] && [ ! -e "$BWGC_RUN/bwgc-secrets.fails" ]'
 : > "$FB/calls"
 check "the mail test sends the code with the vault's mail settings" 'sh -c ". \"$T/lib/lib.sh\"; mail_test 482913" > "$T/out" 2>&1 && grep -qx "sent 482913" "$T/out" && grep -qx "SMTP_PASSWORD_FILE=/run/secrets/SMTP_PASSWORD" "$FB/envfile" && called "$S/SMTP_PASSWORD:/run/secrets/SMTP_PASSWORD:ro" && ! grep -q "ADMIN\|s3 cret" "$FB/envfile"'
+
+# --- vault-settings edited in the console ------------------------------------------
+U=$BWGC_RUN/bwgc-settings.env
+check "settings Vaultwarden is healthy with become the last good ones" 'host run.sh started vaultwarden && cmp -s "$U" "$MNT/state/settings.good"'
+echo bad > "$FB/health"; cp "$U" "$T/u0"; echo LOG_LEVEL=x >> "$U"
+check "  and not while it is unhealthy" 'host run.sh started vaultwarden && cmp -s "$T/u0" "$MNT/state/settings.good"'
+echo ok > "$FB/health"; cp "$T/u0" "$U"
+sed -i 's/^DOMAIN=.*/DOMAIN=new.example.com/; s/^LOG_LEVEL=.*/LOG_LEVEL=info/' "$FB/vs"
+check "a new domain reaches both containers" 'host run.sh pre vaultwarden && host run.sh start vaultwarden && grep -qx DOMAIN=https://new.example.com "$FB/envfile" && host run.sh start bwgc && grep -qx DOMAIN=new.example.com "$FB/envfile"'
+check "  and the host's own checks" '[ "$(sh -c ". \"$T/lib/lib.sh\"; echo \$DOMAIN")" = new.example.com ]'
+cp "$FB/vs" "$T/vs-good"; host run.sh started vaultwarden
+printf 'SMTP_PASSWORD=hunter2\nnot a setting\n' >> "$FB/vs"
+check "a wrong line keeps the last good settings" 'host run.sh pre vaultwarden && cmp -s "$U" "$T/vs-good"'
+check "  and records each problem by line, never the value" 'grep -q "SMTP_PASSWORD belongs in Secret Manager" "$MNT/state/settings.problem" && grep -q "not KEY=value" "$MNT/state/settings.problem" && ! grep -rq hunter2 "$MNT" "$T/out"'
+check "  which the weekly check reports" 'run_ check.sh && called "SETTINGS_PROBLEM=line [0-9]*: SMTP_PASSWORD belongs in Secret Manager;line"'
+cp "$T/vs-good" "$FB/vs"; echo "SMTP_HOST=smtp.example.com" >> "$FB/vs"
+check "settings that pass the check are used" 'host run.sh pre vaultwarden && cmp -s "$U" "$FB/vs" && [ ! -e "$MNT/state/settings.problem" ]'
+check "  until Vaultwarden refuses them (exit 12)" 'EXIT_STATUS=12 host run.sh post vaultwarden && host run.sh pre vaultwarden && cmp -s "$U" "$T/vs-good" && grep -q "would not start" "$MNT/state/settings.problem"'
+check "  and they are not tried again" 'host run.sh pre vaultwarden && cmp -s "$U" "$T/vs-good"'
+echo "SMTP_FROM=v@example.com" >> "$FB/vs"
+check "a fixed version is used and clears the problem" 'host run.sh pre vaultwarden && cmp -s "$U" "$FB/vs" && [ ! -e "$MNT/state/settings.problem" ]'
+touch "$FB/md-down"
+check "the metadata server out of reach keeps the settings in use" 'host run.sh pre vaultwarden && cmp -s "$U" "$FB/vs"'
+rm -f "$U"
+check "  or, after a reboot, the last good ones" 'host run.sh pre vaultwarden && cmp -s "$U" "$T/vs-good"'
+rm -f "$U" "$MNT/state/settings.good"
+check "  and with neither, Vaultwarden waits" '! host run.sh pre vaultwarden && grep -q "could not read vault-settings" "$T/out"'
+rm -f "$FB/md-down" "$FB/vs"
+check "with no vault-settings, the install's domain and Vaultwarden's defaults" 'host run.sh pre vaultwarden && [ ! -s "$U" ] && host run.sh start vaultwarden && [ "$(cat "$FB/envfile")" = DOMAIN=https://vault.example.com ]'
+cp "$T/vs-good" "$FB/vs"; host run.sh pre vaultwarden
 
 check "update.sh with nothing new succeeds" 'run_ update.sh'
 check "it stamps last-update-ok" '[ -n "$(st last-update-ok)" ]'

@@ -101,6 +101,12 @@ check "check reports all good on a healthy host" '[ "$out" = "bwgc check: all go
 out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e DOMAIN=vault.test \
 	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
 check "check flags open sign-ups" 'printf "%s" "$out" | grep -q "sign-ups are open: anyone who finds https://vault.test"'
+out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e SIGNUPS_ALLOWED=false \
+	-e SETTINGS_PROBLEM= -e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
+check "check is quiet when the settings applied" '[ "$out" = "bwgc check: all good" ]'
+out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e SIGNUPS_ALLOWED=false \
+	-e "SETTINGS_PROBLEM=line 4: not KEY=value" -e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
+check "check reports settings the host did not apply" 'printf "%s" "$out" | grep -q "vault-settings metadata was not applied.*line 4: not KEY=value"'
 out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=117 -e UPDATE_STRATEGY= "$IMG" bwgc check 2>&1 || true)
 check "check flags an old COS and updates off" 'printf "%s" "$out" | grep -q "out of support" && printf "%s" "$out" | grep -q "automatic updates are off"'
 d() { date -u -d "@$(( $(date -u +%s) - $1 * 86400 ))" +%F; }

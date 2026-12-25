@@ -12,7 +12,7 @@ Nothing needs doing day to day. The host:
 - is watched by a Google uptime check, which mails you within about half an hour when the vault
   stops answering, even if the instance is down
 - checks itself every Monday and sends mail to `ALERT_EMAIL` when something is wrong: open
-  sign-ups, no recent
+  sign-ups, settings it could not apply, no recent
   backup or upload, no recent image update check, OS updates turned off, an OS release near the
   end of its support, or backups outgrowing the free 5 GB
 
@@ -20,8 +20,8 @@ Nothing needs doing day to day. The host:
 
 ```sh
 v4/bwgc.sh status --instance bwgc --zone ZONE           # units, images, last backup, last check
-v4/bwgc.sh env --instance bwgc --zone ZONE show           # Vaultwarden settings, secrets hidden
-v4/bwgc.sh env --instance bwgc --zone ZONE set KEY=VALUE  # change and restart Vaultwarden
+v4/bwgc.sh env --instance bwgc --zone ZONE show           # the settings in use, secrets hidden
+v4/bwgc.sh env --instance bwgc --zone ZONE set KEY=VALUE  # change, and wait until the vault runs with it
 v4/bwgc.sh env --instance bwgc --zone ZONE unset KEY
 v4/bwgc.sh countries --instance bwgc --zone ZONE cn,au     # drop HTTPS from these countries
 v4/bwgc.sh mail --instance bwgc --zone ZONE                # set up mail and prove it with a code
@@ -31,9 +31,21 @@ Passwords, tokens and keys set with `env` go to the Secret Manager secret `bwgc-
 only the vault's service account can read; the host reads it into memory at each vault start.
 Each change leaves one version and destroys the older ones, so it stays in the free six.
 
-Any [Vaultwarden setting](https://github.com/dani-garcia/vaultwarden/blob/main/.env.template)
-works with `env set`. `ALERT_EMAIL` is where the weekly check sends mail, through the same
-`SMTP_*` settings Vaultwarden uses.
+## Settings
+
+Everything else is the instance's `vault-settings` metadata, which you can edit in the Cloud
+console (Compute Engine, VM instances, the vault, Edit, Metadata) or with `env set`. It holds
+`KEY=value` lines with a hint above each: `DOMAIN`, `EMAIL` (Let's Encrypt, or `internal`) and
+`ACME_CA` for Caddy, and any [Vaultwarden setting](https://github.com/dani-garcia/vaultwarden/blob/main/.env.template)
+for the vault. `ALERT_EMAIL` is where the weekly check sends mail, through the same `SMTP_*`
+settings Vaultwarden uses. Write values without quotes.
+
+When you save, the host restarts Vaultwarden, and Caddy too if `DOMAIN`, `EMAIL` or `ACME_CA`
+changed. Before a new domain, point its DNS A record at the vault, or Caddy cannot get its
+certificate. The host checks every line first. If one is wrong, or Vaultwarden refuses to start
+with the settings, the vault keeps running on the last settings it was healthy with, and the
+weekly check mails you which line is wrong (`bwgc.sh env set` tells you at once). Fix it and
+save again.
 
 ## Restore a backup
 

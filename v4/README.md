@@ -27,6 +27,23 @@ from git to stay patched.
 Guides: [install](docs/install.md), [run](docs/operations.md),
 [move from v3](docs/migrate-from-v3.md).
 
+## Start
+
+[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https%3A%2F%2Fgithub.com%2Fdadatuputi%2Fbitwarden_gcloud&cloudshell_git_branch=v4&cloudshell_workspace=v4)
+
+The button opens Google's free Cloud Shell in your browser with this repository, so there is
+nothing to install. In its terminal, run `./bwgc.sh install --domain vault.example.com --email
+you@example.com --zone us-east1-b`, then `./bwgc.sh mail` when it offers.
+
+After that, the vault's settings live in the Cloud console: Compute Engine, VM instances, the
+vault, Edit, Metadata, the key `vault-settings`. It lists every common setting with a hint
+(the domain, the Let's Encrypt address, sign-ups, mail, push notifications, rate limits,
+logging); see [the template](vault-settings.env). Save, and the host restarts the containers
+with the new settings within a minute. The host checks each line first: a line it cannot use (a
+typo, quotes, a password, a duplicate) leaves the vault on its last good settings, as do settings
+Vaultwarden refuses to start with, and the weekly check mails you the line number, never the
+value. Passwords, tokens and keys go in Secret Manager instead, the secret `bwgc-secrets`.
+
 ## Cost
 
 Everything v4 uses is inside Google's free allowance for one vault in us-west1, us-central1 or
@@ -48,6 +65,7 @@ same account share it):
 | Pulling the job's image (country block only) | Google's `google/cloud-sdk` image from Docker Hub, once a week | inbound data transfer is free | [VPC pricing](https://cloud.google.com/vpc/network-pricing) |
 | IAP TCP forwarding (ssh) | the operator's ssh | no charge | [IAP pricing](https://cloud.google.com/iap/pricing) |
 | IAM, service accounts and roles | one account with two grants; with the country block, a second account and two custom roles | free | [IAM pricing](https://cloud.google.com/iam/pricing) |
+| Instance metadata | the `vault-settings` key, read by the host at each start and watched for changes | reading metadata from inside the VM "does not incur costs" | [About VM metadata: Pricing](https://cloud.google.com/compute/docs/metadata/overview#pricing) |
 | Cloud Shell | where bwgc.sh runs | free | [Free Tier: Cloud Shell](https://cloud.google.com/free/docs/free-cloud-features) |
 
 OS Login, Shielded VM and the Container-Optimized OS image have no price of their own on
@@ -75,7 +93,7 @@ v4/bwgc.sh rollback --instance NEW --to OLD --zone ZONE
 v4/bwgc.sh restore --instance NAME --from gs://BUCKET/OBJECT --zone ZONE
 v4/bwgc.sh upgrade-os --instance NAME --zone ZONE
 v4/bwgc.sh mail --instance NAME --zone ZONE        # set up mail, prove it with a code
-v4/bwgc.sh env --instance NAME --zone ZONE set SIGNUPS_ALLOWED=false
+v4/bwgc.sh env --instance NAME --zone ZONE set SIGNUPS_ALLOWED=false   # or edit vault-settings in the console
 ```
 
 Settings ending in `TOKEN`, `PASSWORD`, `KEY` or `SECRET`, and `DATABASE_URL`, set with `env` go
@@ -122,7 +140,7 @@ host. The Caddy-side alternatives (caddy-ratelimit, a CrowdSec bouncer) need a c
 build, which v4 also dropped. What protects logins instead:
 
 - Vaultwarden's own per-address rate limits, on by default: 10 login or 2FA attempts in a burst,
-  then one a minute (`LOGIN_RATELIMIT_*`); 3 admin logins, then one per 5 minutes. The admin
+  then one a minute (`LOGIN_RATELIMIT_*` in `vault-settings`); 3 admin logins, then one per 5 minutes. The admin
   page is off unless `ADMIN_TOKEN` is set. Caddy passes the real client address, so the limits
   apply per client. That still allows about 1,440 guesses a day from one address and never
   bans; `bwgc.sh env set LOGIN_RATELIMIT_SECONDS=300` cuts it to about 290 at little cost to a
@@ -140,6 +158,7 @@ log file (and an image to sign and maintain), or a custom Caddy build with a rat
 |---|---|
 | `bwgc.sh` | install, migrate, rollback, restore, upgrade-os, status, env |
 | `lib-cloud-config.sh` | renders the host's cloud-config |
+| `vault-settings.env` | the hints `install` puts in the `vault-settings` metadata |
 | `host/` | scripts the host runs, written by cloud-config |
 | `image/` | the bwgc image |
 | `release.env` | the published image's name and the workflow allowed to sign it |

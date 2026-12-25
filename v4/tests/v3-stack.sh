@@ -61,12 +61,21 @@ check "the v3 containers are gone" '[ -z "$(docker ps -aq --filter label=com.doc
 check "the pre-migration backup holds the account" '$S tar -xzOf "$bk" db.sqlite3 > "$T/db" && python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); sys.exit(0 if c.execute(\"select client_kdf_iter from users\").fetchall()==[(634567,)] else 1)" "$T/db"'
 sed -n 's/^SECRETS //p' "$T/convert.out" | base64 -d > "$T/secrets.env"
 check "the SMTP password goes out for Secret Manager, byte for byte" 'grep -qxF "SMTP_PASSWORD=$SMTP_PW" "$T/secrets.env"'
-check "  and stays off the disk" '! $S grep -q "^SMTP_PASSWORD=" "$M/vaultwarden.env"'
+check "  and stays off the disk" '! $S grep -rqF "$SMTP_PW" "$M/data" "$M/caddy" "$M/backups/"*.tar.gz 2>/dev/null'
+# vault-settings as bwgc.sh migrate builds it, checked as the host checks it.
+die() { echo "$*" >&2; exit 1; }
+eval "$(sed -n '/^merge_settings() {/,/^}/p' "$ROOT/v4/bwgc.sh")"
+eval "$(sed -n '/^settings_problems() {/,/^}/p' "$ROOT/v4/host/lib.sh")"
+cp "$ROOT/v4/vault-settings.env" "$T/vs"
+{ printf 'DOMAIN=%s\nEMAIL=%s\n' "$(sed -n 's/^DOMAIN //p' "$T/convert.out")" "$(sed -n 's/^EMAIL //p' "$T/convert.out")"
+  sed -n 's/^SETTING //p' "$T/convert.out"; } | merge_settings set "$T/vs"
+check "v3's settings make a vault-settings the host accepts" 'settings_problems < "$T/vs"'
+check "  with its mail settings" 'grep -q "^SMTP_HOST=." "$T/vs"'
 check "the data belongs to uid 1000" '[ "$(stat -c %u "$M/data")" = 1000 ]'
 
 # --- v4's Vaultwarden on the converted data, as run.sh starts it --------------------
 VW=vaultwarden/server:latest-alpine
-$S cp "$M/vaultwarden.env" "$T/vw.env"; $S chmod 644 "$T/vw.env"
+{ grep -vE '^[[:space:]]*(DOMAIN|EMAIL|ACME_CA)=' "$T/vs"; echo "DOMAIN=https://$(sed -n 's/^DOMAIN=//p' "$T/vs")"; } > "$T/vw.env"
 # One file per secret and KEY_FILE settings, as run.sh passes them.
 mkdir -p "$T/sec"; fe=
 while IFS= read -r kv; do

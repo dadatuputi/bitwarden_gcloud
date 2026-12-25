@@ -26,6 +26,7 @@ out=$(job --network bwgc --memory 64m --tmpfs /tmp --env-file "$mailenv" -v "$fw
 	-e "LAST_UPDATE_OK=$(read_state last-update-ok)" -e "LAST_BACKUP_OK=$(read_state last-backup-ok)" \
 	-e "LAST_UPLOAD_OK=$(read_state last-upload-ok)" -e "BACKUP_BYTES=$(read_state last-backup-bytes)" \
 	-e "BACKUP_BUCKET=${BACKUP_BUCKET:-}" -e "BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-90}" \
+	-e "SETTINGS_PROBLEM=$(paste -sd ';' "$STATE/settings.problem" 2>/dev/null || true)" \
 	-e "DOMAIN=$DOMAIN" -- check) || rc=$?
 rm -f "$mailenv" "$fw"
 printf '%s\n' "$out" | tee "$STATE/last-check"

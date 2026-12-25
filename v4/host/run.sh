@@ -1,17 +1,9 @@
 #!/bin/sh
-# run.sh pre|start vaultwarden|bwgc  -- ExecStartPre and ExecStart of the two units.
+# run.sh pre|start|started|post vaultwarden|bwgc  -- ExecStartPre, ExecStart, ExecStartPost and ExecStopPost of the two units.
 set -eu
 . /var/lib/bwgc/lib.sh
 
 action=$1; unit=$2
-
-env_file() { # env_file <file> <lines...>: written once, never overwritten
-	f=$1; shift
-	[ -e "$f" ] && return 0
-	umask 077
-	printf '%s\n' "$@" > "$f.tmp" && mv "$f.tmp" "$f"
-	log "created $f"
-}
 
 pre() {
 	require_mount
@@ -42,22 +34,11 @@ pre() {
 		if [ "$owner" != 1000 ] || [ -n "$(find "$DATA" -xdev ! -uid 1000 -print -quit 2>/dev/null)" ]; then
 			die "$DATA has files not owned by uid 1000 (a restore as root?). Fix with: sudo chown -R 1000:1000 $DATA"
 		fi
-		env_file "$MOUNT/vaultwarden.env" \
-			"DOMAIN=https://$DOMAIN" \
-			"SIGNUPS_ALLOWED=true" \
-			"SHOW_PASSWORD_HINT=false" \
-			"LOG_LEVEL=warn"
+		apply_settings
 		if ! fetch_secrets; then
 			[ -d "$SECRETS" ] || die "no secrets yet; systemd tries again"
 			log "using the secrets read earlier this boot"
 		fi
-		# Vaultwarden refuses KEY and KEY_FILE together.
-		for f in "$SECRETS"/*; do
-			[ -f "$f" ] || continue; k=${f##*/}
-			if grep -q "^$k=" "$MOUNT/vaultwarden.env"; then
-				sed -i "/^$k=/d" "$MOUNT/vaultwarden.env"; log "removed $k from vaultwarden.env: Secret Manager has it"
-			fi
-		done
 		if [ -z "$(digest_of vaultwarden)" ]; then
 			sh /var/lib/bwgc/update.sh --bootstrap
 		fi
@@ -65,7 +46,7 @@ pre() {
 	bwgc)
 		mkdir -p "$CADDY/data" "$CADDY/config" "$CADDY/custom"
 		chown -R 1000:1000 "$CADDY"
-		env_file "$MOUNT/bwgc.env" "DOMAIN=$DOMAIN" "EMAIL=$EMAIL" ${ACME_CA:+"ACME_CA=$ACME_CA"}
+		[ -f "$USE" ] || apply_settings
 		;;
 	esac
 	docker rm -f "$unit" >/dev/null 2>&1 || true
@@ -76,8 +57,16 @@ start() {
 	[ -n "$image" ] || die "no image recorded for $unit"
 	set -- --rm --name "$unit" --network bwgc \
 		--user 1000:1000 --read-only --cap-drop ALL --security-opt no-new-privileges \
-		--log-opt max-size=10m --log-opt max-file=3 \
-		--env-file "$MOUNT/$unit.env"
+		--log-opt max-size=10m --log-opt max-file=3
+	env=${BWGC_RUN:-/run}/bwgc-$unit.env
+	(
+		umask 077
+		case "$unit" in
+		vaultwarden) grep -vE '^[[:space:]]*(DOMAIN|EMAIL|ACME_CA)=' "$USE"; echo "DOMAIN=https://$(setting DOMAIN)" ;;
+		bwgc) caddy_env | grep -v '=$' ;;
+		esac > "$env.tmp" && mv "$env.tmp" "$env"
+	)
+	set -- "$@" --env-file "$env"
 	case "$unit" in
 	vaultwarden)
 		for f in "$SECRETS"/*; do [ ! -f "$f" ] || set -- "$@" -e "${f##*/}_FILE=/run/secrets/${f##*/}"; done
@@ -92,8 +81,24 @@ start() {
 	esac
 }
 
+# Settings Vaultwarden is healthy with become the last good ones.
+started() {
+	[ "$unit" = vaultwarden ] || return 0
+	wait_healthy vaultwarden 150 || { log "Vaultwarden is not healthy yet; its settings are not marked good"; return 0; }
+	cp "$USE" "$STATE/settings.good.tmp" && mv "$STATE/settings.good.tmp" "$STATE/settings.good"
+}
+
+# Vaultwarden exits 12 on settings it cannot run with.
+post() {
+	[ "$unit" = vaultwarden ] && [ "${EXIT_STATUS:-}" = 12 ] && [ -f "$USE" ] && mountpoint -q "$MOUNT" || return 0
+	cksum < "$USE" > "$STATE/settings.rejected"; echo "$REFUSED" > "$STATE/settings.problem"
+	log "Vaultwarden refused vault-settings"
+}
+
 case "$action" in
 pre) pre ;;
 start) start ;;
-*) die "usage: run.sh pre|start vaultwarden|bwgc" ;;
+started) started ;;
+post) post ;;
+*) die "usage: run.sh pre|start|started|post vaultwarden|bwgc" ;;
 esac

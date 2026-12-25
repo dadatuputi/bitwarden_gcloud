@@ -113,7 +113,6 @@ eval "$(sed -n "/^V3_CONVERT='/,/^'\$/p" "$V4/bwgc.sh")"
 printf 'DROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$V3_CONVERT" | sed "s#^M=/mnt/disks/bwgc;#M=$M;#; s#/var/lib/bwgc/compose.sh#/dev/null#" \
 	| PATH="$T/bin:$PATH" sh -s > "$T/convert.out" 2>&1 || true
 check "v3 conversion completes" 'grep -q CONVERTED "$T/convert.out"'
-[ -f "$M/vaultwarden.env" ] || { cat "$T/convert.out"; : > "$M/vaultwarden.env"; }
 cat > "$T/want.secrets" <<'EOF'
 ADMIN_TOKEN=$argon2id$v=19$m=65540,t=3,p=4$abc$def
 SMTP_PASSWORD=pa ss"word'$HOME `x`
@@ -121,14 +120,13 @@ EOF
 cat > "$T/want.env" <<'EOF'
 SMTP_HOST=smtp.example.com
 SIGNUPS_ALLOWED=false
-DOMAIN=https://vault.example.com
 SHOW_PASSWORD_HINT=false
 ALERT_EMAIL=me@example.com
 EOF
-check "v3 env keeps allow-listed values byte for byte, and drops names with no value" 'cmp -s "$T/want.env" "$M/vaultwarden.env"'
-check "  and passes its secrets out, byte for byte, for Secret Manager" 'sed -n "s/^SECRETS //p" "$T/convert.out" | base64 -d | cmp -s "$T/want.secrets" -'
-check "  leaving none on the disk" '! grep -rq "pa ss" "$M/vaultwarden.env" "$M/bwgc.env"'
-check "v3 bwgc.env has domain and email" '[ "$(cat "$M/bwgc.env" 2>/dev/null)" = "$(printf "DOMAIN=vault.example.com\nEMAIL=me@example.com")" ]'
+check "v3 settings keep allow-listed values byte for byte, and drop names with no value" 'sed -n "s/^SETTING //p" "$T/convert.out" | cmp -s "$T/want.env" -'
+check "  and pass its secrets out, byte for byte, for Secret Manager" 'sed -n "s/^SECRETS //p" "$T/convert.out" | base64 -d | cmp -s "$T/want.secrets" -'
+check "  leaving none on the disk" '! grep -rq "pa ss" "$M"'
+check "v3 domain and email are reported" 'grep -qx "DOMAIN vault.example.com" "$T/convert.out" && grep -qx "EMAIL me@example.com" "$T/convert.out"'
 check "v3 country list is reported for the firewall" 'grep -qx "COUNTRIES CN AU" "$T/convert.out"'
 check "v3 data moved and linked back" '[ -f "$M/data/rsa_key.pem" ] && [ -L "$D/bitwarden" ]'
 check "v3 caddy certificates copied" '[ -f "$M/caddy/data/x/cert" ]'
@@ -144,21 +142,26 @@ printf 'DROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$V3_CONVERT" | sed "s#^M=/mnt/
 	| PATH="$T/bin:$PATH" sh -s > "$T/convert3.out" 2>&1 || true
 check "v3 conversion refuses when data/ exists beside a real v3 folder" 'grep -q ALREADY_CONVERTED "$T/convert3.out"'
 
-# --- env edit -------------------------------------------------------------------
-eval "$(sed -n "/^ENV_EDIT='/,/^'\$/p" "$V4/bwgc.sh")"
-mkdir -p "$T/m"; printf 'SMTP_HOST=old\nADMIN_TOKEN=secret\n' > "$T/m/vaultwarden.env"
-printf 'MOUNT=%s\n' "$T/m" > "$T/lib.sh"
-run_edit() { # run_edit op args...
-	op=$1; shift
-	b64=$(for a in "$@"; do printf '%s\n' "$a"; done | base64 | tr -d '\n')
-	printf 'TARGET=vaultwarden\nOP=%s\nARGS=%s\n%s' "$op" "$b64" "$ENV_EDIT" | sed "s#/var/lib/bwgc/lib.sh#$T/lib.sh#" | PATH="$T/bin:$PATH" sh -s
-}
-run_edit set 'SMTP_HOST=smtp.new' "SMTP_PASSWORD=a'b\"c \$d" >/dev/null
-check "env set replaces and adds with exact values" '[ "$(cat "$T/m/vaultwarden.env")" = "$(printf "ADMIN_TOKEN=secret\nSMTP_HOST=smtp.new\nSMTP_PASSWORD=a'"'"'b\"c \$d")" ]'
-check "env show masks secrets" 'run_edit show | grep -qx "ADMIN_TOKEN=(set)" && ! run_edit show | grep -q secret'
-run_edit unset SMTP_HOST >/dev/null
-check "env unset removes the key" '! grep -q ^SMTP_HOST= "$T/m/vaultwarden.env"'
-check "env refuses a bad name" '! run_edit set "bad name=x" >/dev/null 2>&1'
+# --- vault-settings: merging and checking ----------------------------------------
+eval "$(lib_fn merge_settings)"
+die() { echo "$*" >&2; exit 1; }
+cp "$V4/vault-settings.env" "$T/vs"
+printf 'DOMAIN=vault.example.com\nEMAIL=me@example.com\nSIGNUPS_ALLOWED=false\nSMTP_HOST=smtp.new\nNEW_ONE=a b=c\n' | merge_settings set "$T/vs"
+check "set replaces a line in place" '[ "$(grep -c "^SIGNUPS_ALLOWED=" "$T/vs")" = 1 ] && grep -qx SIGNUPS_ALLOWED=false "$T/vs"'
+check "  fills the empty domain and e-mail" 'grep -qx DOMAIN=vault.example.com "$T/vs" && grep -qx EMAIL=me@example.com "$T/vs"'
+check "  puts a key below its commented example" '[ "$(grep -A1 "^# SMTP_HOST=" "$T/vs" | tail -1)" = SMTP_HOST=smtp.new ]'
+check "  appends a key the template lacks, value exact" '[ "$(tail -1 "$T/vs")" = "NEW_ONE=a b=c" ]'
+printf 'SMTP_HOST=x\n' | merge_settings unset "$T/vs"
+check "unset removes the key and keeps its hint" '! grep -q "^SMTP_HOST=" "$T/vs" && grep -q "^# SMTP_HOST=" "$T/vs"'
+check "refuses a bad name" '! (printf "bad name=x\n" | merge_settings set "$T/vs") 2>/dev/null'
+eval "$(sed -n '/^settings_problems() {/,/^}/p' "$V4/host/lib.sh")"
+check "the template with values passes the host's check" 'settings_problems < "$T/vs"'
+check "the bare template fails only on the empty domain and e-mail" '[ "$(settings_problems < "$V4/vault-settings.env" | sed "s/^line [0-9]*: //" | paste -sd"|" -)" = "DOMAIN is a host name such as vault.example.com|EMAIL is an address or internal" ]'
+printf '# hint\n\nSMTP_PASSWORD=hunter2\nSMTP_HOST "x"\nROCKET_PORT=1\nSMTP_FROM="a@b"\nLOG_LEVEL=warn\nLOG_LEVEL=info\nACME_CA=http://x\nEMAIL=internal\nDOMAIN=v.example.com\n' > "$T/badvs"
+settings_problems < "$T/badvs" > "$T/problems" && bad "bad settings are refused" || ok "bad settings are refused"
+check "  each problem names its line" '[ "$(cut -d: -f1 "$T/problems" | paste -sd, -)" = "line 3,line 4,line 5,line 6,line 8,line 9" ]'
+check "  and never a value" '! grep -qE "hunter2|a@b|http://x" "$T/problems"'
+check "  a secret is sent to Secret Manager" 'grep -qx "line 3: SMTP_PASSWORD belongs in Secret Manager" "$T/problems"'
 
 # --- resolve_digest against a mock registry -----------------------------------
 eval "$(lib_fn resolve_digest)"

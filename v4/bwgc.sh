@@ -7,7 +7,7 @@
 #   bwgc.sh restore    --instance NAME --from gs://BUCKET/OBJECT | FILE
 #   bwgc.sh upgrade-os --instance NAME         newest COS, newest host config
 #   bwgc.sh status     --instance NAME [--alert-email ADDR]   (ADDR: set up the outage alert)
-#   bwgc.sh env        --instance NAME [--bwgc] show | set KEY=VALUE... | unset KEY...
+#   bwgc.sh env        --instance NAME show | set KEY=VALUE... | unset KEY...
 #   bwgc.sh countries  --instance NAME [cn,au | off]   drop HTTPS from these countries
 #   bwgc.sh mail       --instance NAME         set up mail and prove it with a code
 #   bwgc.sh print-cloud-config [install options]
@@ -60,7 +60,7 @@ DROP_TUNNEL=0
 ALERT_TO=
 DROP_BACKUP_METHOD=0
 DELETE_OLD=0
-ENV_TARGET=vaultwarden
+VS=
 
 say() { printf '\n=== %s\n' "$*"; }
 die() { printf 'bwgc.sh: %s\n' "$*" >&2; exit 1; }
@@ -128,7 +128,6 @@ while [ $# -gt 0 ]; do
 	--drop-tunnel) DROP_TUNNEL=1; shift ;;
 	--drop-backup-method) DROP_BACKUP_METHOD=1; shift ;;
 	--delete-old) DELETE_OLD=1; shift ;;
-	--bwgc) ENV_TARGET=bwgc; shift ;;
 	--) shift; break ;;
 	-h|--help) usage ;;
 	-*) die "unknown option: $1" ;;
@@ -192,6 +191,35 @@ load_settings() { # load_settings <instance>
 		v=$(printf '%s\n' "$s" | sed -n "s/^$k='\(.*\)'\$/\1/p" | sed "s/'\\\\''/'/g")
 		eval "$k=\$v"
 	done
+}
+
+# The vault-settings metadata: the template with its hints, KEY=value lines merged in.
+merge_settings() { # merge_settings set|unset <settings file> < KEY=value lines
+	while IFS= read -r kv; do
+		[ -n "$kv" ] || continue
+		k=${kv%%=*}
+		case "$k" in ""|*[!A-Z0-9_]*) die "not a variable name: $k" ;; esac
+		if grep -q "^$k=" "$2"; then
+			awk -v k="$k" -v kv="$kv" -v op="$1" \
+				'index($0, k "=") == 1 { if (op == "set" && !d) print kv; d = 1; next } { print }' "$2"
+		elif [ "$1" = set ]; then
+			# below its commented example, if the template has one
+			awk -v k="$k" -v kv="$kv" '{ print } !d && $0 ~ "^# ?" k "=" { print kv; d = 1 } END { if (!d) print kv }' "$2"
+		else
+			cat "$2"
+		fi > "$2.tmp"
+		mv "$2.tmp" "$2"
+	done
+}
+new_settings() { # -> VS: the template with this install's values
+	VS=$(mktemp)
+	cp "$V4_DIR/vault-settings.env" "$VS"
+	printf 'DOMAIN=%s\nEMAIL=%s\n%s\n' "$DOMAIN" "$EMAIL" "${ACME_CA:+ACME_CA=$ACME_CA}" | merge_settings set "$VS"
+}
+read_vault_settings() { # read_vault_settings <instance> -> VS; empty if it has none
+	VS=$(mktemp)
+	gc compute instances describe "$1" --zone "$ZONE" --format='value(metadata.items.vault-settings)' > "$VS" \
+		|| die "could not read $1"
 }
 
 # --- shared resources ----------------------------------------------------------
@@ -496,7 +524,7 @@ create_instance() { # create_instance <name> <extra metadata k=v,...>
 		--image-family "$IMAGE_FAMILY" --image-project cos-cloud \
 		--boot-disk-size 10GB --boot-disk-type pd-standard \
 		--disk "name=$DISK_NAME,device-name=$DISK_NAME,mode=rw,boot=no" \
-		--metadata-from-file "user-data=$CC,bwgc-settings=$SETTINGS" \
+		--metadata-from-file "user-data=$CC,bwgc-settings=$SETTINGS${VS:+,vault-settings=$VS}" \
 		--metadata "enable-oslogin=TRUE,block-project-ssh-keys=TRUE,cos-update-strategy=update_enabled,google-logging-enabled=false${2:+,$2}" \
 		--service-account "$SA" --scopes https://www.googleapis.com/auth/cloud-platform \
 		--tags "$TAGS" ${ADDRESS:+--address "$ADDRESS"} ${LABELS:+--labels "$LABELS"} \
@@ -549,9 +577,10 @@ EOF
 	gc compute disks create "$DISK_NAME" --zone "$ZONE" --size "$DISK_SIZE" --type pd-standard \
 		${LABELS:+--labels "$LABELS"} >/dev/null
 	TAGS=$TAG
+	new_settings
 	write_cloud_config
 	create_instance "$NAME" ""
-	rm -f "$CC" "$SETTINGS"
+	rm -f "$CC" "$SETTINGS" "$VS"
 	ip=$(gc compute instances describe "$NAME" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
 	wait_ready "$NAME" || die "the vault did not come up; see: $0 status --instance $NAME --zone $ZONE"
 	ensure_uptime "$NAME" || echo "WARNING: the outage alert could not be set up" >&2
@@ -560,8 +589,9 @@ EOF
 Installed. Point an A record for $DOMAIN at $ip.
 Set up mail, which the vault and its alerts need, with:
     $0 mail --instance $NAME --zone $ZONE
-After you create your account, close sign-ups:
-    $0 env --instance $NAME --zone $ZONE set SIGNUPS_ALLOWED=false
+Every other setting, with a hint for each, is in the Cloud console: Compute
+Engine, VM instances, $NAME, Edit, Metadata, vault-settings. After you create
+your account, set SIGNUPS_ALLOWED=false there.
 EOF
 	if [ -t 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
 		go=; ask go "Set up mail now? (y/n)" y
@@ -697,9 +727,9 @@ case "$method" in email|rclone) [ "$DROP_BACKUP_METHOD" = 1 ] || { echo "BACKUP_
 docker inspect bitwarden >/dev/null 2>&1 || { echo "NO_VAULT"; exit 7; }
 
 umask 077
+v3domain=
 keys=" ADMIN_TOKEN SIGNUPS_ALLOWED INVITATIONS_ALLOWED SHOW_PASSWORD_HINT SMTP_HOST SMTP_FROM SMTP_FROM_NAME SMTP_PORT SMTP_SECURITY SMTP_USERNAME SMTP_PASSWORD PUSH_ENABLED PUSH_INSTALLATION_ID PUSH_INSTALLATION_KEY PUSH_RELAY_URI PUSH_IDENTITY_URI YUBICO_CLIENT_ID YUBICO_SECRET_KEY YUBICO_SERVER ORG_CREATION_USERS TZ LOG_LEVEL DOMAIN "
 docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" > $M/.v3-env
-: > $M/vaultwarden.env.tmp
 secrets=
 while IFS= read -r line; do
 	case "$line" in *=*) ;; *) continue ;; esac
@@ -707,17 +737,16 @@ while IFS= read -r line; do
 	case "$keys" in *" $k "*) ;; *) continue ;; esac
 	[ -n "$v" ] || continue
 	case "$k" in *TOKEN|*PASSWORD|*KEY|*SECRET) secrets="$secrets$line
-" ;; *) printf "%s\n" "$line" >> $M/vaultwarden.env.tmp ;; esac
+" ;; DOMAIN) v3domain=${v#https://} ;; *) printf "SETTING %s\n" "$line" ;; esac
 done < $M/.v3-env
 echo "SECRETS $(printf "%s" "$secrets" | base64 | tr -d "\n")"
 alert=$(docker inspect backup --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^BACKUP_EMAIL_TO=//p")
-case "$alert" in *@*) case "$alert" in *"<"*) ;; *) printf "ALERT_EMAIL=%s\n" "$alert" >> $M/vaultwarden.env.tmp ;; esac ;; esac
+case "$alert" in *@*) case "$alert" in *"<"*) ;; *) printf "SETTING ALERT_EMAIL=%s\n" "$alert" ;; esac ;; esac
 rm -f $M/.v3-env
 proxy_env=$(docker inspect proxy --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null || true)
 domain=$(printf "%s\n" "$proxy_env" | sed -n "s/^DOMAIN=//p")
 email=$(printf "%s\n" "$proxy_env" | sed -n "s/^EMAIL=//p")
-[ -n "$domain" ] || domain=$(sed -n "s#^DOMAIN=https://##p" $M/vaultwarden.env.tmp)
-printf "DOMAIN=%s\nEMAIL=%s\n" "$domain" "$email" > $M/bwgc.env.tmp
+[ -n "$domain" ] || domain=${v3domain:-}
 countries=$(docker inspect countryblock --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^COUNTRIES=//p")
 [ -z "$countries" ] || echo "COUNTRIES $countries"
 
@@ -740,8 +769,6 @@ if [ $moved = 0 ]; then
 	mv $D/bitwarden $M/data
 	ln -s ../data $D/bitwarden
 fi
-mv $M/vaultwarden.env.tmp $M/vaultwarden.env
-mv $M/bwgc.env.tmp $M/bwgc.env
 mkdir -p $M/caddy/data $M/caddy/config $M/caddy/custom
 [ -d $D/caddy/data ] && cp -a $D/caddy/data/. $M/caddy/data/
 chown -R 1000:1000 $M/data $M/caddy $M/backups
@@ -808,9 +835,11 @@ EOF
 	secret_edit set <<EOF
 $(printf '%s\n' "$out" | sed -n 's/^SECRETS //p' | base64 -d)
 EOF
+	new_settings
+	printf '%s\n' "$out" | sed -n 's/^SETTING //p' | merge_settings set "$VS"
 	write_cloud_config
 	replace_instance "$INSTANCE" "$new" 1 "bwgc-replaces=$INSTANCE"
-	rm -f "$CC" "$SETTINGS"
+	rm -f "$CC" "$SETTINGS" "$VS"
 	ensure_uptime "$new" || echo "WARNING: the outage alert could not be set up" >&2
 	if [ -n "$carried" ]; then
 		# A separate run, so set -e holds inside it.
@@ -926,9 +955,11 @@ cmd_upgrade_os() {
 	confirm "Replace $INSTANCE with $new on $IMAGE_FAMILY, with this script's host configuration?"
 	# The names of the country block's rules, for the new instance's weekly check.
 	rules=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(metadata.items.bwgc-country-rules)' | sed 's/ *$//')
+	read_vault_settings "$INSTANCE"
+	[ -s "$VS" ] || { rm -f "$VS"; new_settings; }
 	write_cloud_config
 	replace_instance "$INSTANCE" "$new" 0 ${rules:+"bwgc-country-rules=$rules"}
-	rm -f "$CC" "$SETTINGS"
+	rm -f "$CC" "$SETTINGS" "$VS"
 	if [ "$DELETE_OLD" -eq 1 ]; then
 		gc compute instances delete "$INSTANCE" --zone "$ZONE" >/dev/null
 		echo "deleted $INSTANCE"
@@ -955,31 +986,21 @@ done
 echo \"cos:     \$(sed -n s/^BUILD_ID=//p /etc/os-release)\""'
 }
 
-ENV_EDIT='
-set -eu
+ENV_WAIT='
 . /var/lib/bwgc/lib.sh
-f=$MOUNT/$TARGET.env
-umask 077
-touch "$f"
-case "$OP" in
-show) sed "s/^\([A-Z_]*\(TOKEN\|PASSWORD\|KEY\|SECRET\)[A-Z_]*\)=.*/\1=(set)/" "$f"; exit 0 ;;
-set|unset)
-	cp "$f" "$f.new"
-	printf "%s" "$ARGS" | base64 -d > "$f.args"
-	while IFS= read -r kv; do
-		[ -n "$kv" ] || continue
-		k=${kv%%=*}
-		case "$k" in ""|*[!A-Z0-9_]*) echo "not a variable name: $k" >&2; exit 2 ;; esac
-		grep -v "^$k=" "$f.new" > "$f.tmp" || true; mv "$f.tmp" "$f.new"
-		[ "$OP" = set ] && printf "%s\n" "$kv" >> "$f.new"
-	done < "$f.args"
-	rm -f "$f.args"
-	mv "$f.new" "$f"
-	systemctl restart "$TARGET.service"
-	echo "updated $f and restarted $TARGET" ;;
-esac
+[ -z "$RESTART" ] || (lock; systemctl restart vaultwarden.service)
+i=0
+while [ $i -lt 40 ]; do
+	if [ "$(cat "$USE.seen" 2>/dev/null)" = "$WANT" ]; then
+		if [ -s "$STATE/settings.problem" ]; then echo "NOT APPLIED; the vault keeps its last good settings:"; cat "$STATE/settings.problem"; exit 1; fi
+		if [ "$(cksum < "$USE")" = "$WANT" ] && healthy vaultwarden; then echo "the vault runs with these settings"; exit 0; fi
+	fi
+	sleep 5; i=$((i + 1))
+done
+echo "the vault has not applied the settings after 200 seconds; see: journalctl -u vaultwarden -u bwgc-settings-watch"
+exit 1
 '
-# Keys whose values are secrets live in Secret Manager, the rest in the env file.
+# Keys whose values are secrets live in Secret Manager, the rest in vault-settings.
 # Vaultwarden's secret settings all end in one of these words (SHOW_PASSWORD_HINT does not).
 is_secret() { case "${1%%=*}" in *TOKEN|*PASSWORD|*KEY|*SECRET|DATABASE_URL) return 0 ;; esac; return 1; }
 secret_edit() { # secret_edit set|unset < KEY=value lines: one new version, the older ones destroyed
@@ -1003,24 +1024,31 @@ cmd_env() {
 	op=${1:-show}; [ $# -gt 0 ] && shift
 	case "$op" in show|set|unset) ;; *) die "env takes show, set or unset" ;; esac
 	load_settings "$INSTANCE"; SECRET=$TAG-secrets
+	read_vault_settings "$INSTANCE"
+	if [ "$op" = show ]; then
+		grep -v '^[[:space:]]*\(#\|$\)' "$VS" || true
+		rm -f "$VS"
+		gc secrets versions access latest --secret "$SECRET" | sed -n 's/^\([A-Z0-9_]*\)=.*/\1=(set, in Secret Manager)/p'
+		return 0
+	fi
 	plain=; secret=
 	for a in "$@"; do
-		if [ "$ENV_TARGET" = vaultwarden ] && is_secret "$a"; then secret="$secret$a
+		if is_secret "$a"; then secret="$secret$a
 "; else plain="$plain$a
 "; fi
 	done
 	if [ -n "$secret" ]; then
-		secret_edit "$op" <<EOF
-$secret
-EOF
+		printf '%s' "$secret" | secret_edit "$op"
 		echo "updated $SECRET in Secret Manager"
 	fi
-	# Values travel base64-encoded, so no quoting reaches the remote shell.
-	b64=$(printf '%s' "$plain" | base64 | tr -d '\n')
-	printf 'TARGET=%s\nOP=%s\nARGS=%s\n%s' "$ENV_TARGET" "$op" "$b64" "$ENV_EDIT" | vm "$INSTANCE" 'sudo sh -s'
-	if [ "$op" = show ] && [ "$ENV_TARGET" = vaultwarden ]; then
-		gc secrets versions access latest --secret "$SECRET" | sed -n 's/^\([A-Z0-9_]*\)=.*/\1=(set, in Secret Manager)/p'
+	if [ -n "$plain" ]; then
+		[ -s "$VS" ] || { rm -f "$VS"; new_settings; }
+		printf '%s' "$plain" | merge_settings "$op" "$VS"
+		gc compute instances add-metadata "$INSTANCE" --zone "$ZONE" --metadata-from-file "vault-settings=$VS" >/dev/null
+		echo "updated vault-settings on $INSTANCE"
 	fi
+	want=$(cksum < "$VS"); rm -f "$VS"
+	printf 'WANT=%s\nRESTART=%s\n%s' "$(sq "$want")" "$(sq "$secret")" "$ENV_WAIT" | vm "$INSTANCE" 'sudo sh -s'
 }
 
 cmd_countries() {
@@ -1045,7 +1073,6 @@ cmd_mail() {
 	[ -n "$INSTANCE" ] || die "pass --instance"
 	[ -t 0 ] || die "mail asks questions: run it in a terminal"
 	load_settings "$INSTANCE"
-	ENV_TARGET=vaultwarden
 	[ -n "$ALERT_TO" ] || [ "$EMAIL" = internal ] || ALERT_TO=$EMAIL
 	cat <<EOF
 
@@ -1079,9 +1106,8 @@ EOF
 			ask m_to "Send the vault's alerts to" "${ALERT_TO:-$d}"
 			set -- SMTP_HOST="$m_host" SMTP_PORT="$m_port" SMTP_SECURITY="$m_sec" SMTP_FROM="$m_from" ALERT_EMAIL="$m_to"
 			[ -z "$m_user" ] || set -- "$@" SMTP_USERNAME="$m_user" SMTP_PASSWORD="$m_pass"
-			[ -n "$m_user" ] || cmd_env unset SMTP_USERNAME SMTP_PASSWORD >/dev/null
-			cmd_env set "$@"
-			wait_ready "$INSTANCE" || { echo "the vault did not start with these settings; try again"; continue; }
+			[ -n "$m_user" ] || cmd_env unset SMTP_USERNAME SMTP_PASSWORD >/dev/null || true
+			if ! cmd_env set "$@"; then echo "Change the settings and try again."; continue; fi
 			edit=0
 		fi
 		code=$(od -An -N4 -tu4 /dev/urandom | awk '{ printf "%06d", $1 % 1000000 }')

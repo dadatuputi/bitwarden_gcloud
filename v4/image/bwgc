@@ -127,7 +127,9 @@ check() {
 "
 	done < "$( [ -r /fw ] && echo /fw || echo /dev/null)"	# reported above
 
-	[ "${SIGNUPS_ALLOWED:-true}" = false ] || add "sign-ups are open: anyone who finds https://${DOMAIN:-the vault} can create an account. Once your accounts exist, run: bwgc.sh env set SIGNUPS_ALLOWED=false"
+	[ -z "${SETTINGS_PROBLEM:-}" ] || add "the vault-settings metadata was not applied, so the vault runs on its last good settings: $SETTINGS_PROBLEM. Fix it in the Cloud console (VM instances, the vault, Edit, Metadata)"
+
+	[ "${SIGNUPS_ALLOWED:-true}" = false ] || add "sign-ups are open: anyone who finds https://${DOMAIN:-the vault} can create an account. Once your accounts exist, set SIGNUPS_ALLOWED=false in the vault-settings metadata (or run: bwgc.sh env set SIGNUPS_ALLOWED=false)"
 
 	if [ -z "$problems" ]; then
 		echo "bwgc check: all good"

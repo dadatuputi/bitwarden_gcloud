@@ -38,7 +38,9 @@ password in Secret Manager and the rest in the vault's settings, restarts the va
 a six-digit code through the vault's own mail settings. Mail works once you type the code back.
 
 Then create your account and close sign-ups. Until you close them, anyone who finds the name
-can create an account, and the weekly check mails you about it:
+can create an account, and the weekly check mails you about it. In the Cloud console, open
+Compute Engine, VM instances, `bwgc`, Edit, and under Metadata change `SIGNUPS_ALLOWED=true` to
+`false` in `vault-settings`, then Save. Or from Cloud Shell:
 
 ```sh
 v4/bwgc.sh env --instance bwgc --zone us-east1-b set SIGNUPS_ALLOWED=false

@@ -46,6 +46,7 @@ case "$1 $2 $3" in
 	*labels*) echo "bwgctest=1" ;;
 	*status*) cat "$I/$n/status" ;;
 	*bwgc-settings*) cat "$I/$n/settings" 2>/dev/null || true ;;
+	*vault-settings*) cat "$I/$n/vs" 2>/dev/null || true ;;
 	*serviceAccounts*) cat "$I/$n/sa" 2>/dev/null || echo "sa@p.iam.gserviceaccount.com" ;;
 	*bwgc-country-rules*) sed -n 's/^bwgc-country-rules=//p' "$I/$n/md" 2>/dev/null || true ;;
 	esac ;;
@@ -75,7 +76,10 @@ case "$1 $2 $3" in
 	[ -z "$ip" ] || [ -z "$(iphold "$ip")" ] || { echo "ERROR: address in use" >&2; exit 1; }
 	mkdir -p "$I/$n"; echo RUNNING > "$I/$n/status"; echo "$d" > "$I/$n/disk"; echo "$ip" > "$I/$n/ip"
 	echo "$tags" | tr , ';' > "$I/$n/tags"
-	m=$(arg --metadata-from-file "$@"); cp "${m##*bwgc-settings=}" "$I/$n/settings"
+	m=$(arg --metadata-from-file "$@")
+	for kv in $(printf '%s\n' "$m" | tr , ' '); do
+		case "$kv" in bwgc-settings=*) cp "${kv#*=}" "$I/$n/settings" ;; vault-settings=*) cp "${kv#*=}" "$I/$n/vs" ;; esac
+	done
 	arg --metadata "$@" | tr , '\n' | grep '^bwgc-country-rules=' > "$I/$n/md" || rm -f "$I/$n/md" ;;
 "compute instances delete") rm -rf "${I:?}/$4" ;;
 "compute addresses list")
@@ -96,12 +100,12 @@ case "$1 $2 $3" in
 		case "$in" in
 		*V3CONVERT_MARK*|*ALREADY_CONVERTED*)
 			failing convert && { echo "tar: write error"; exit 1; }
-			printf 'BACKUP /mnt/disks/bwgc/backups/v3-before-v4-x.tar.gz\nDOMAIN vault.example.com\nEMAIL me@example.com\n'
+			printf 'BACKUP /mnt/disks/bwgc/backups/v3-before-v4-x.tar.gz\nDOMAIN vault.example.com\nEMAIL me@example.com\nSETTING SIGNUPS_ALLOWED=false\n'
 			echo "SECRETS $(printf 'ADMIN_TOKEN=tok\nSMTP_PASSWORD=p w\n' | base64 | tr -d '\n')"
 			[ ! -s "$G/v3-countries" ] || echo "COUNTRIES $(cat "$G/v3-countries")"; echo CONVERTED ;;
-		*'systemctl restart "$TARGET.service"'*)
-			printf '%s\n' "$in" | sed -n 's/^OP=//p' >> "$G/env-ops-$n"
-			printf '%s\n' "$in" | sed -n 's/^ARGS=//p' | base64 -d >> "$G/env-$n" ;;
+		*'WANT='*)
+			printf '%s\n' "$in" | sed -n "s/^RESTART='\(..*\)'\$/restart/p" >> "$G/env-restarts-$n"
+			echo "the vault runs with these settings" ;;
 		esac ;;
 	*mail_test*) [ ! -e "$G/mail-fails" ] || { echo "curl: (67) Login denied" >&2; exit 1; }; echo "${c##*mail_test }" | tr -dc 0-9 > "$G/mail-$n" ;;
 	*"systemctl is-active vaultwarden bwgc"*)
@@ -146,7 +150,9 @@ case "$1 $2 $3" in
 	printf '%s\n' "$(arg --image "$@")" "$(arg --service-account "$@")" "$(arg --args "$@")" > "$G/job"
 	arg --set-env-vars "$@" > "$G/job.env" ;;
 "run jobs add-iam-policy-binding") echo "$(arg --member "$@") $(arg --role "$@")" >> "$G/job.invoker" ;;
-"compute instances add-metadata") arg --metadata "$@" > "$I/$4/md" ;;
+"compute instances add-metadata")
+	m=$(arg --metadata-from-file "$@")
+	case "$m" in vault-settings=*) cp "${m#*=}" "$I/$4/vs" ;; *) arg --metadata "$@" > "$I/$4/md" ;; esac ;;
 "compute instances remove-metadata") rm -f "$I/$4/md" ;;
 "run jobs execute")
 	[ -e "$G/job" ] || exit 1
@@ -181,7 +187,7 @@ export PATH="$T/bin:$PATH" BWGC_WAIT_SLEEP=0 BWGC_WAIT_TRIES=3 CALLS="$T/calls" 
 # The fake knows the conversion script by this marker.
 grep -q '^echo CONVERTED$' "$V4/bwgc.sh" || { echo "bwgc.sh no longer ends its conversion with CONVERTED" >&2; exit 1; }
 sed 's/^echo CONVERTED$/echo CONVERTED # V3CONVERT_MARK/' "$V4/bwgc.sh" > "$T/bwgc.sh"
-cp "$V4/lib-cloud-config.sh" "$V4/release.env" "$T/"; cp -r "$V4/host" "$T/"
+cp "$V4/lib-cloud-config.sh" "$V4/release.env" "$V4/vault-settings.env" "$T/"; cp -r "$V4/host" "$T/"
 
 D=sha256:0000000000000000000000000000000000000000000000000000000000000000
 COMMON="--project p --zone us-east1-b --account a@example.com --yes --image-digest ghcr.io/x/y@$D --vaultwarden-digest ghcr.io/v/w@$D"
@@ -213,7 +219,8 @@ S=$G/sec/bwgc-secrets
 check "v3's passwords and tokens go to Secret Manager" '[ "$(grep -c . "$S/2")" = 3 ] && grep -qx "SMTP_PASSWORD=p w" "$S/2" && grep -qx ADMIN_TOKEN=tok "$S/2"'
 check "  with one version left to read" '[ -e "$S/1.gone" ] && [ "$(ls "$S" | grep -vc gone)" = 1 ]'
 check "  that only the vault's service account may read" '[ "$(cat "$S.reader")" = "serviceAccount:bwgc-vault@p.iam.gserviceaccount.com" ]'
-check "  and not in the instance's settings" '! grep -q "tok\|p w" "$G/i/v4/settings"'
+check "  and not in the instance's settings" '! grep -q "=tok$\|p w" "$G/i/v4/settings" "$G/i/v4/vs"'
+check "v3's plain settings go to vault-settings, below the hints" 'grep -qx SIGNUPS_ALLOWED=false "$G/i/v4/vs" && [ "$(grep -c "^SIGNUPS_ALLOWED=" "$G/i/v4/vs")" = 1 ] && grep -qx DOMAIN=vault.example.com "$G/i/v4/vs" && grep -qx EMAIL=me@example.com "$G/i/v4/vs"'
 
 for step in "stop v3" "detach-disk v3" "delete-access-config v3" "create v4" "health v4"; do
 	world "$(echo "$step" | tr ' ' -)"
@@ -268,6 +275,7 @@ rm -f "$G/failed"
 # shellcheck disable=SC2086
 echo "bwgc-country-rules=bwgc-block-cn-1 bwgc-block-ru-1" > "$G/i/v4/md"
 check "upgrade-os succeeds" 'run upgrade-os --instance v4 --name v4b $COMMON && serves v4b && quiet v4'
+check "  and carries vault-settings over unchanged" '[ -s "$G/i/v4b/vs" ] && cmp -s "$G/i/v4/vs" "$G/i/v4b/vs"'
 check "  and the new instance names the country block's rules for its weekly check" '[ "$(cat "$G/i/v4b/md")" = "bwgc-country-rules=bwgc-block-cn-1 bwgc-block-ru-1" ]'
 
 # --- country block in VPC firewall rules --------------------------------------------------
@@ -343,15 +351,17 @@ mail() { # mail <answers>: bwgc.sh mail on a terminal
 	return "$s"
 }
 world mail
-inst v4 RUNNING v3data 203.0.113.7 "bwgc"; echo "TAG='bwgc'" > "$G/i/v4/settings"; echo "EMAIL='me@example.com'" >> "$G/i/v4/settings"
+inst v4 RUNNING v3data 203.0.113.7 "bwgc"; echo "TAG='bwgc'" > "$G/i/v4/settings"; echo "EMAIL='me@example.com'" >> "$G/i/v4/settings"; echo "DOMAIN='vault.example.com'" >> "$G/i/v4/settings"
 mkdir -p "$G/sec/bwgc-secrets"; echo "# x" > "$G/sec/bwgc-secrets/1"
 check "mail asks for the settings and stops at the right code" 'mail "smtp.example.com\n\n\nme@example.com\np w\n\n\n482913\n" && grep -q "Mail works" "$T/out"'
-check "  the password goes to Secret Manager, not the instance" 'grep -qx "SMTP_PASSWORD=p w" "$G/sec/bwgc-secrets/2" && ! grep -q "p w" "$G/env-v4"'
-check "  the rest to the vault's settings" '[ "$(sort "$G/env-v4" | tr "\n" " ")" = "ALERT_EMAIL=me@example.com SMTP_FROM=me@example.com SMTP_HOST=smtp.example.com SMTP_PORT=587 SMTP_SECURITY=starttls SMTP_USERNAME=me@example.com " ]'
+check "  the password goes to Secret Manager, not the instance" 'grep -qx "SMTP_PASSWORD=p w" "$G/sec/bwgc-secrets/2" && ! grep -q "p w" "$G/i/v4/vs"'
+check "  the rest to the vault's settings" '[ "$(grep -E "^(SMTP|ALERT)" "$G/i/v4/vs" | sort | tr "\n" " ")" = "ALERT_EMAIL=me@example.com SMTP_FROM=me@example.com SMTP_HOST=smtp.example.com SMTP_PORT=587 SMTP_SECURITY=starttls SMTP_USERNAME=me@example.com " ]'
+check "  which start from the hints, with the vault's domain" 'grep -q "^# Settings of your bitwarden_gcloud v4 vault" "$G/i/v4/vs" && grep -qx DOMAIN=vault.example.com "$G/i/v4/vs"'
+check "  and Vaultwarden restarted for the new password" 'grep -qx restart "$G/env-restarts-v4"'
 check "  and the code went out through the vault" '[ "$(cat "$G/mail-v4")" = 482913 ]'
 check "security off with a login is refused at the prompt" 'mail "smtp.example.com\n25\noff\nme@example.com\nsmtp.example.com\n\n\n\nme@example.com\np w\n\n\n482913\n" && grep -q "would send the login in clear" "$T/out" && grep -q "Mail works" "$T/out"'
-check "a wrong code asks again" 'mail "smtp.example.com\n465\n\n\n\nme@example.com\n111111\n482913\n" && grep -q "not the code" "$T/out" && grep -q "Mail works" "$T/out" && grep -qx SMTP_SECURITY=force_tls "$G/env-v4"'
-check "  with no user name, none is kept" 'grep -qx unset "$G/env-ops-v4" && ! grep -q "^SMTP_PASSWORD=" "$G/sec/bwgc-secrets/$(ls "$G/sec/bwgc-secrets" | grep -v gone | sort -n | tail -1)"'
+check "a wrong code asks again" 'mail "smtp.example.com\n465\n\n\n\nme@example.com\n111111\n482913\n" && grep -q "not the code" "$T/out" && grep -q "Mail works" "$T/out" && grep -qx SMTP_SECURITY=force_tls "$G/i/v4/vs"'
+check "  with no user name, none is kept" '! grep -q "^SMTP_USERNAME=" "$G/i/v4/vs" && ! grep -q "^SMTP_PASSWORD=" "$G/sec/bwgc-secrets/$(ls "$G/sec/bwgc-secrets" | grep -v gone | sort -n | tail -1)"'
 : > "$G/mail-fails"
 check "a send that fails says so and can stop" '! mail "smtp.example.com\n\n\n\n\nme@example.com\nq\n" && grep -q "could not send" "$T/out" && grep -q "Login denied" "$T/out"'
 check "mail needs a terminal" '! ( cd "$G/run" && sh "$T/bwgc.sh" mail --instance v4 $COMMON < /dev/null ) > "$T/out" 2>&1 && grep -q "in a terminal" "$T/out"'
