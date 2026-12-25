@@ -9,6 +9,7 @@ renamed or recreated repository does not match).
 One-time setup, by a project owner, from any machine with gcloud and gh:
 
 ```sh
+set -e
 P=bwgc-e2e
 export CLOUDSDK_CORE_PROJECT=$P   # this shell only; the default project is unchanged
 gcloud services enable compute.googleapis.com iap.googleapis.com oslogin.googleapis.com \
@@ -47,11 +48,18 @@ expression: >-
 EOF
 gcloud projects add-iam-policy-binding $P --member "serviceAccount:$SA" --role roles/secretmanager.admin \
   --condition-from-file "${TMPDIR:-/tmp}/bwgctest-v4-secrets.yaml" --format none
-# The country block's two custom roles, made here so that CI may grant them but never change them.
-gcloud iam roles create bwgcCountryBlock --project $P --title "bitwarden_gcloud country block" --stage GA \
-  --permissions compute.firewalls.create,compute.firewalls.delete,compute.firewalls.get,compute.firewalls.list,compute.firewalls.update,compute.networks.updatePolicy,compute.globalOperations.get
-gcloud iam roles create bwgcFirewallReader --project $P --title "bitwarden_gcloud firewall reader" --stage GA \
-  --permissions compute.firewalls.get
+# The country block's two custom roles, made or set here so that CI may grant them but never change them.
+# Runs from a Mac leave them in place, so an existing role is updated.
+role() { # role <id> <title> <permissions>: made, or set to exactly these if it exists
+  if gcloud iam roles describe $1 --project $P >/dev/null 2>&1; then
+    gcloud iam roles update $1 --project $P --title "$2" --stage GA --permissions $3 --format none
+  else
+    gcloud iam roles create $1 --project $P --title "$2" --stage GA --permissions $3 --format none
+  fi
+}
+role bwgcCountryBlock "bitwarden_gcloud country block" \
+  compute.firewalls.create,compute.firewalls.delete,compute.firewalls.get,compute.firewalls.list,compute.firewalls.update,compute.networks.updatePolicy,compute.globalOperations.get
+role bwgcFirewallReader "bitwarden_gcloud firewall reader" compute.firewalls.get
 # Project roles CI may grant: those two, and no other.
 cat > "${TMPDIR:-/tmp}/bwgctest-v4-grants.yaml" <<EOF
 title: country block roles only
