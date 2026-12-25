@@ -156,7 +156,8 @@ check "unset removes the key and keeps its hint" '! grep -q "^SMTP_HOST=" "$T/vs
 check "refuses a bad name" '! (printf "bad name=x\n" | merge_settings set "$T/vs") 2>/dev/null'
 eval "$(sed -n '/^settings_problems() {/,/^}/p' "$V4/host/lib.sh")"
 check "the template with values passes the host's check" 'settings_problems < "$T/vs"'
-check "the bare template fails only on the empty domain and e-mail" '[ "$(settings_problems < "$V4/vault-settings.env" | sed "s/^line [0-9]*: //" | paste -sd"|" -)" = "DOMAIN is a host name such as vault.example.com|EMAIL is an address or internal" ]'
+check "the bare template passes: an empty domain or e-mail means the install's" 'settings_problems < "$V4/vault-settings.env"'
+check "  but a wrong one does not" '! printf "DOMAIN=https://v.example.com\n" | settings_problems >/dev/null && ! printf "EMAIL=me\n" | settings_problems >/dev/null'
 printf '# hint\n\nSMTP_PASSWORD=hunter2\nSMTP_HOST "x"\nROCKET_PORT=1\nSMTP_FROM="a@b"\nLOG_LEVEL=warn\nLOG_LEVEL=info\nACME_CA=http://x\nEMAIL=internal\nDOMAIN=v.example.com\n' > "$T/badvs"
 settings_problems < "$T/badvs" > "$T/problems" && bad "bad settings are refused" || ok "bad settings are refused"
 check "  each problem names its line" '[ "$(cut -d: -f1 "$T/problems" | paste -sd, -)" = "line 3,line 4,line 5,line 6,line 8,line 9" ]'

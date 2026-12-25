@@ -201,9 +201,9 @@ settings_problems() { # stdin: settings. Prints each problem, never a value; fai
 	k ~ /(TOKEN|PASSWORD|KEY|SECRET)$/ || k == "DATABASE_URL" { print "line " NR ": " k " belongs in Secret Manager"; bad = 1; next }
 	k ~ /^(ROCKET_.*|IP_HEADER|DATA_FOLDER|.*_FILE)$/ { print "line " NR ": " k " is set by bwgc"; bad = 1; next }
 	v ~ /^["\047]/ { print "line " NR ": " k " has quotes, which would become part of the value"; bad = 1; next }
-	k == "DOMAIN" && v !~ /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/ { print "line " NR ": DOMAIN is a host name such as vault.example.com"; bad = 1 }
-	k == "EMAIL" && v !~ /^[^ @]+@[^ @]+$/ && v != "internal" { print "line " NR ": EMAIL is an address or internal"; bad = 1 }
-	k == "ACME_CA" && v !~ /^https:\/\/[^ ]+$/ { print "line " NR ": ACME_CA is an https:// address"; bad = 1 }
+	k == "DOMAIN" && v != "" && v !~ /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/ { print "line " NR ": DOMAIN is a host name such as vault.example.com"; bad = 1 }
+	k == "EMAIL" && v != "" && v !~ /^[^ @]+@[^ @]+$/ && v != "internal" { print "line " NR ": EMAIL is an address or internal"; bad = 1 }
+	k == "ACME_CA" && v != "" && v !~ /^https:\/\/[^ ]+$/ { print "line " NR ": ACME_CA is an https:// address"; bad = 1 }
 	seen[k]++ { print "line " NR ": " k " is set twice"; bad = 1 }
 	END { exit bad }'
 }

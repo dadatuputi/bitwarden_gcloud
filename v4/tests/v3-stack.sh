@@ -69,7 +69,7 @@ eval "$(sed -n '/^settings_problems() {/,/^}/p' "$ROOT/v4/host/lib.sh")"
 cp "$ROOT/v4/vault-settings.env" "$T/vs"
 { printf 'DOMAIN=%s\nEMAIL=%s\n' "$(sed -n 's/^DOMAIN //p' "$T/convert.out")" "$(sed -n 's/^EMAIL //p' "$T/convert.out")"
   sed -n 's/^SETTING //p' "$T/convert.out"; } | merge_settings set "$T/vs"
-check "v3's settings make a vault-settings the host accepts" 'settings_problems < "$T/vs"'
+check "v3's settings make a vault-settings the host accepts" 'settings_problems < "$T/vs"' || settings_problems < "$T/vs"
 check "  with its mail settings" 'grep -q "^SMTP_HOST=." "$T/vs"'
 check "the data belongs to uid 1000" '[ "$(stat -c %u "$M/data")" = 1000 ]'
 
