@@ -54,7 +54,7 @@ eval "$(sed -n "/^V3_CONVERT='/,/^'\$/p" "$ROOT/v4/bwgc.sh")"
 # shellcheck disable=SC2154
 conv() { # conv <stage> <output>
 	printf 'STAGE=%s\nNEWDISK=\nDROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$1" "$V3_CONVERT" \
-		| sed "s#^M=/mnt/disks/bwgc\$#M=$M#; s#/var/lib/bwgc/compose.sh#$T/compose.sh#; s#\$(docker ps -aq)#\$(docker ps -aq --filter label=com.docker.compose.project=bwgcv3test)#" \
+		| sed "s#^M=/mnt/disks/bwgc\$#M=$M#; s#/var/lib/bwgc/compose.sh#$T/compose.sh#; s#\$(docker ps -aq)#\$(docker ps -aq --filter label=com.docker.compose.project=bwgcv3test)#; s#\$(docker ps -q)#\$(docker ps -q --filter label=com.docker.compose.project=bwgcv3test)#" \
 		| $S env PATH="$T/bin:$PATH" sh -s > "$2" 2>&1 || true
 }
 conv probe "$T/probe.out"
@@ -63,7 +63,7 @@ conv convert "$T/convert.out"
 check "the conversion completes" 'grep -q CONVERTED "$T/convert.out"' || cat "$T/convert.out"
 bk=$(sed -n 's/^BACKUP //p' "$T/convert.out")
 check "the v3 containers are gone" '[ -z "$(docker ps -aq --filter label=com.docker.compose.project=bwgcv3test)" ]'
-check "the pre-migration backup holds the account" '$S tar -xzOf "$bk" db.sqlite3 > "$T/db" && python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); sys.exit(0 if c.execute(\"select client_kdf_iter from users\").fetchall()==[(634567,)] else 1)" "$T/db"'
+check "the pre-migration backup holds the account" 'mkdir -p "$T/bk" && $S tar -xzf "$bk" -C "$T/bk" && $S chmod -R a+r "$T/bk" && cp "$T/bk/db.sqlite3" "$T/db" && { [ ! -e "$T/bk/db.sqlite3-wal" ] || cp "$T/bk/db.sqlite3-wal" "$T/db-wal"; } && python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); sys.exit(0 if c.execute(\"select client_kdf_iter from users\").fetchall()==[(634567,)] else 1)" "$T/db"'
 sed -n 's/^SECRETS //p' "$T/probe.out" | base64 -d > "$T/secrets.env"
 check "the SMTP password goes out for Secret Manager, byte for byte" 'grep -qxF "SMTP_PASSWORD=$SMTP_PW" "$T/secrets.env"'
 check "  and stays off the disk" '! $S grep -rqF "$SMTP_PW" "$M/data" "$M/caddy" "$M/backups/"*.tar.gz 2>/dev/null'

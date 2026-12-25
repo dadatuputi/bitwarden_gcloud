@@ -833,6 +833,8 @@ else
 	mkdir -p $M/backups
 	systemctl stop bwgc-supervise.timer bwgc.service 2>/dev/null || true
 	sh /var/lib/bwgc/compose.sh down --remove-orphans >/dev/null 2>&1 || true
+	run=$(docker ps -q)
+	[ -z "$run" ] || docker stop $run >/dev/null
 	docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
 	set --
 	for f in $keep; do [ -e $D/bitwarden/$f ] && set -- "$@" $f; done
