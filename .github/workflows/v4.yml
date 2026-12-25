@@ -26,6 +26,10 @@ on:
         description: Migrate scenario from earlier installs instead (all, or one name from OLD_KINDS in v4/tests/gce/v4-gce-test.sh)
         type: string
         default: ""
+      cleanup:
+        description: Instead of testing, delete what these runs left in bwgc-e2e (their ids, space-separated)
+        type: string
+        default: ""
       vm_image:
         description: Also push this build, signed, as NAME:24h for a long-running test VM (ttl.sh/bwgc-v4-vm-<16+ random chars>)
         type: string
@@ -197,8 +201,14 @@ jobs:
           CF_DNS_TOKEN: ${{ inputs.acme && secrets.CF_DNS_TOKEN || '' }}
           CF_ZONE_ID: ${{ inputs.acme && vars.CF_ZONE_ID || '' }}
           SA: ${{ vars.V4_GCE_SA }}
+          CLEANUP: ${{ inputs.cleanup }}
         run: |
           set -eu
+          for id in $CLEANUP; do
+            v4/tests/gce/v4-gce-test.sh --project bwgc-e2e --zone us-east1-b --account "$SA" \
+              --countries-sa "v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com" --cleanup-only "$id"
+          done
+          [ -z "$CLEANUP" ] || exit 0
           printf '%s' "$IMAGES" | base64 -d > "$RUNNER_TEMP/images.env"
           set -- --project bwgc-e2e --zone us-east1-b --account "$SA" --images "$RUNNER_TEMP/images.env" \
             --instance-sa "v4-gce-inst@bwgc-e2e.iam.gserviceaccount.com" --countries-sa "v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com"

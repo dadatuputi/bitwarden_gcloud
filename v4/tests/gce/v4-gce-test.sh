@@ -160,12 +160,11 @@ cleanup() {
 	for x in $({ g secrets list --format='value(name.basename())' 2>/dev/null | grep "^$P" || true; }); do
 		del secret "$x" secrets delete "$x"
 	done
-	for u in $(g monitoring policies list --filter="displayName~$P" --format='value(name)' 2>/dev/null); do
-		del "alert policy" "$u" monitoring policies delete "$u"
-	done
-	for u in $(g monitoring uptime list-configs --filter="displayName~$P" --format='value(name)' 2>/dev/null); do
-		del "uptime check" "$u" monitoring uptime delete "$u"
-	done
+	# Named "bwgc INSTANCE (DOMAIN)" by bwgc.sh; the instance name says whose it is.
+	g monitoring policies list --filter="displayName~$P" --format='value(name,displayName)' 2>/dev/null \
+		| while read -r u _ who _; do mine "$who" && del "alert policy" "$who" monitoring policies delete "$u"; done
+	g monitoring uptime list-configs --filter="displayName~$P" --format='value(name,displayName)' 2>/dev/null \
+		| while read -r u _ who _; do mine "$who" && del "uptime check" "$who" monitoring uptime delete "$u"; done
 	for u in $(g beta monitoring channels list --filter='displayName="bwgc alerts"' --format='value(name)' 2>/dev/null); do
 		case " ${CH0:-} " in *" $u "*) ;; *) del "notification channel" "$u" beta monitoring channels delete "$u" ;; esac
 	done
