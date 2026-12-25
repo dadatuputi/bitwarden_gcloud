@@ -32,7 +32,7 @@ C=$FAKE/c
 case "$1" in
 ps) case "$*" in *Names*) cat "$FAKE/names" ;; *) sed 's/^/id-/' "$FAKE/names" ;; esac; exit 0 ;;
 stop|rm|start) exit 0 ;;
-exec) [ "$3" = /vaultwarden ] || exit 1; cp "$FAKE/data/db.sqlite3" "$FAKE/data/db_20261224_000000.sqlite3"; exit 0 ;;
+exec) exit 1 ;;
 inspect)
 	n=$2; [ -d "$C/$n" ] || exit 1
 	case "$*" in

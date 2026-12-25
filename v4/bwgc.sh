@@ -831,16 +831,12 @@ if [ $KIND = boot-disk ]; then
 	tar -czf $M/backups/v3-before-v4-$ts.tar.gz -C $M/data "$@"
 else
 	mkdir -p $M/backups
-	docker exec bitwarden /vaultwarden backup >/dev/null
-	snap=$(cd $D/bitwarden && ls -1 db_*.sqlite3 | tail -1)
-	mv $D/bitwarden/$snap $M/backups/db.sqlite3
-	set --
-	for f in $keep; do [ $f = db.sqlite3 ] || [ $f = db.sqlite3-wal ] || [ ! -e $D/bitwarden/$f ] || set -- "$@" $f; done
-	tar -czf $M/backups/v3-before-v4-$ts.tar.gz -C $M/backups db.sqlite3 -C $D/bitwarden "$@"
-	rm -f $M/backups/db.sqlite3
 	systemctl stop bwgc-supervise.timer bwgc.service 2>/dev/null || true
 	sh /var/lib/bwgc/compose.sh down --remove-orphans >/dev/null 2>&1 || true
 	docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
+	set --
+	for f in $keep; do [ -e $D/bitwarden/$f ] && set -- "$@" $f; done
+	tar -czf $M/backups/v3-before-v4-$ts.tar.gz -C $D/bitwarden "$@"
 	if [ $moved = 0 ]; then
 		mv $D/bitwarden $M/data
 		ln -s ../data $D/bitwarden

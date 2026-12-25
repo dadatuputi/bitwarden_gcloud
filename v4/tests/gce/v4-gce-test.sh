@@ -77,6 +77,7 @@ REGION=${ZONE%-*}
 OLD_KINDS='
 v3.3.0          v3.3.0   -                                   1 0
 v3.3.0-tunnel   v3.3.0   -                                   1 1
+v3.3.0-oldvw    v3.3.0   vaultwarden/server:1.30.1-alpine    1 0
 2026-01         26afb58  vaultwarden/server:1.35.1-alpine    0 0
 2023-11         3126460  vaultwarden/server:1.30.1-alpine    0 0
 2023-04         df14647  vaultwarden/server:1.28.1-alpine    0 0

@@ -242,7 +242,7 @@ apply_settings() {
 			p=$REFUSED
 		elif [ "$nd" != "$od" ] && ! points_here "$nd"; then
 			echo "$nd" > "$STATE/settings.dns"
-			p="DOMAIN's A record does not point at this vault's address yet; the vault switches within an hour of it doing so"
+			p="DOMAIN's A record does not point at this vault's address yet (with Cloudflare, set it to DNS only, proxy off); the vault switches within an hour of it doing so"
 		else
 			mv "$cand" "$USE"; rm -f "$STATE/settings.problem"
 			exit 0

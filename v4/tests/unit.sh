@@ -103,7 +103,7 @@ case "\$1 \$2" in
 "inspect backup") cat "$T/env.backup"; exit 0 ;;
 "inspect proxy") cat "$T/env.proxy"; exit 0 ;;
 "inspect countryblock") printf 'COUNTRIES=CN AU\nTZ=UTC\n'; exit 0 ;;
-"exec bitwarden") cp "$D/bitwarden/db.sqlite3" "$D/bitwarden/db_20261224_000000.sqlite3"; exit 0 ;;
+"exec bitwarden") exit 1 ;;
 esac
 exit 0
 EOF
