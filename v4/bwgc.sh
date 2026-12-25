@@ -532,11 +532,17 @@ create_instance() { # create_instance <name> <extra metadata k=v,...>
 	echo "created $1 on $IMAGE_FAMILY"
 }
 
-wait_ready() { # wait_ready <instance>
+# A new install has no certificate until DNS points at it: Caddy answering on
+# port 80 and Vaultwarden healthy is enough then.
+READY_HTTPS='healthy bwgc && echo 200'
+READY_HTTP='healthy vaultwarden && curl -s -o /dev/null -w "%{http_code}" --max-time 10 --resolve "$DOMAIN:80:127.0.0.1" "http://$DOMAIN/" | grep -q "^[23]" && echo 200'
+wait_ready() { # wait_ready <instance> [http]
+	ready=$READY_HTTPS; [ "${2:-}" != http ] || ready=$READY_HTTP
 	printf 'waiting for %s' "$1"
 	i=0
 	while [ $i -lt "${BWGC_WAIT_TRIES:-60}" ]; do
-		if out=$(vm "$1" 'sudo sh -c ". /var/lib/bwgc/lib.sh; echo \$(systemctl is-active vaultwarden bwgc) \$(healthy bwgc && echo 200)"' 2>/dev/null | tr -d '\r'); then
+		if out=$(printf '. /var/lib/bwgc/lib.sh\necho $(systemctl is-active vaultwarden bwgc) $(%s)\n' "$ready" \
+			| vm "$1" 'sudo sh -s' 2>/dev/null | tr -d '\r'); then
 			case "$out" in "active active 200") printf ' ready\n'; return 0 ;; esac
 		fi
 		printf '.'; sleep "${BWGC_WAIT_SLEEP:-10}"; i=$((i + 1))
@@ -582,7 +588,7 @@ EOF
 	create_instance "$NAME" ""
 	rm -f "$CC" "$SETTINGS" "$VS"
 	ip=$(gc compute instances describe "$NAME" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
-	wait_ready "$NAME" || die "the vault did not come up; see: $0 status --instance $NAME --zone $ZONE"
+	wait_ready "$NAME" http || die "the vault did not come up; see: $0 status --instance $NAME --zone $ZONE"
 	ensure_uptime "$NAME" || echo "WARNING: the outage alert could not be set up" >&2
 	cat <<EOF
 

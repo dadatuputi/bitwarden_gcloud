@@ -111,14 +111,14 @@ case "$1 $2 $3" in
 			echo "$in" | grep -x 'DROP_TUNNEL=.' >> "$G/convert-flags"
 			failing convert && { echo "tar: write error"; exit 1; }
 			printf 'BACKUP /mnt/disks/bwgc/backups/v3-before-v4-x.tar.gz\n'; echo CONVERTED ;;
+		*"systemctl is-active vaultwarden bwgc"*)
+			failing "health $n" && : > "$G/unhealthy-$n"
+			[ -n "$disk" ] && [ ! -e "$G/unhealthy-$n" ] && echo "active active 200" || echo "inactive inactive" ;;
 		*'WANT='*)
 			printf '%s\n' "$in" | sed -n "s/^RESTART='\(..*\)'\$/restart/p" >> "$G/env-restarts-$n"
 			echo "the vault runs with these settings" ;;
 		esac ;;
 	*mail_test*) [ ! -e "$G/mail-fails" ] || { echo "curl: (67) Login denied" >&2; exit 1; }; echo "${c##*mail_test }" | tr -dc 0-9 > "$G/mail-$n" ;;
-	*"systemctl is-active vaultwarden bwgc"*)
-		failing "health $n" && : > "$G/unhealthy-$n"
-		[ -n "$disk" ] && [ ! -e "$G/unhealthy-$n" ] && echo "active active 200" || echo "inactive inactive" ;;
 	*"healthy vaultwarden && healthy bwgc"*|*"curl -sf -o /dev/null http://localhost:80/alive"*)
 		{ [ -n "$disk" ] || [ -e "$G/boot-$n" ]; } && [ ! -e "$G/unhealthy-$n" ] ;;
 	*"compose.sh up"*) echo "$n" >> "$G/compose-up" ;;
