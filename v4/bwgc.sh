@@ -255,16 +255,23 @@ ensure_bucket() {
 }
 
 # A new service account can take a minute to be visible to IAM.
+ungrant() { # ungrant <service account> <project role>; retried when IAM reports a concurrent change
+	for i in 1 2 3 4 5 6; do
+		out=$(gc projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:$1" \
+			--role "projects/$PROJECT/roles/$2" --all 2>&1 >/dev/null) && return 0
+		case "$out" in *"concurrent policy changes"*) sleep $((5 + i * 2)) ;; *) return 0 ;; esac
+	done
+}
 grant() { # grant <what> <gcloud args...>
 	what=$1; shift
 	err=$(mktemp); i=0
 	until gc "$@" >/dev/null 2>"$err"; do
 		i=$((i + 1))
-		if [ "$i" -ge 18 ] || ! grep -q 'does not exist' "$err"; then
+		if [ "$i" -ge 18 ] || ! grep -q 'does not exist\|concurrent policy changes' "$err"; then
 			cat "$err" >&2; rm -f "$err"; die "could not $what"
 		fi
-		[ "$i" -gt 1 ] || echo "waiting for the new service account to appear..."
-		sleep 10
+		[ "$i" -gt 1 ] || ! grep -q 'does not exist' "$err" || echo "waiting for the new service account to appear..."
+		sleep $((5 + i * 2))
 	done
 	rm -f "$err"
 }
@@ -428,10 +435,8 @@ cb_job_remove() { # cb_job_remove <vault service account> <instance>
 	cb_names
 	gc scheduler jobs delete "$CB_JOB" --location "$REGION" >/dev/null 2>&1 && echo "deleted the schedule $CB_JOB" || true
 	gc run jobs delete "$CB_JOB" --region "$REGION" >/dev/null 2>&1 && echo "deleted the Cloud Run job $CB_JOB" || true
-	gc projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:$CB_SA" \
-		--role "projects/$PROJECT/roles/bwgcCountryBlock" --all >/dev/null 2>&1 || true
-	[ -z "${1:-}" ] || gc projects remove-iam-policy-binding "$PROJECT" --member "serviceAccount:$1" \
-		--role "projects/$PROJECT/roles/bwgcFirewallReader" --all >/dev/null 2>&1 || true
+	ungrant "$CB_SA" bwgcCountryBlock
+	[ -z "${1:-}" ] || ungrant "$1" bwgcFirewallReader
 	[ -z "${2:-}" ] || gc compute instances remove-metadata "$2" --zone "$ZONE" --keys bwgc-country-rules >/dev/null 2>&1 || true
 	[ -n "${BWGC_CB_SA:-}" ] || { gc iam service-accounts delete "$CB_SA" >/dev/null 2>&1 && echo "deleted service account $CB_SA"; } || true
 }

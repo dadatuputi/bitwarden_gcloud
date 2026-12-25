@@ -501,7 +501,7 @@ EOF
 	started() { on4 "$I" "sudo docker inspect $1 --format {{.State.StartedAt}}"; }
 	bstart=$(started bwgc)
 	sed -i 's/^LOG_LEVEL=.*/LOG_LEVEL=info/' "$vsf"
-	echo "ACME_CA=https://acme-v02.api.letsencrypt.org/directory" >> "$vsf"
+	sed -i '/^ACME_CA=/d' "$vsf"; echo "ACME_CA=https://acme-v02.api.letsencrypt.org/directory" >> "$vsf"
 	setvs
 	lvl() { [ "$(envof LOG_LEVEL)" = LOG_LEVEL=info ]; }
 	try "a console edit reaches Vaultwarden on its own" wait_for "the new setting" 120 lvl || true
