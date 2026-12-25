@@ -594,7 +594,15 @@ migrate() {
 	on3 "$V3" 'cd ~/bitwarden_gcloud
 if grep -q bwgc-compose utilities/install-alias.sh; then sh utilities/install-alias.sh >/dev/null; . ~/.bwgc-compose.sh; docker-compose up -d
 elif grep -q "docker compose" utilities/install-alias.sh; then docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:$PWD" -w="$PWD" docker compose up -d
-else docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:$PWD" -w="$PWD" docker/compose up -d; fi >/dev/null 2>&1' || true
+else docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:$PWD" -w="$PWD" docker/compose up -d; fi > ~/compose.log 2>&1' || true
+	# docker/compose (Compose 1.26) may no longer talk to the Docker on current
+	# COS; containers it made years ago still run, so make the same ones with
+	# Compose v2.
+	if [ -z "$(on3 "$V3" 'docker ps -aq --filter name=^bitwarden$')" ]; then
+		echo "  this era's compose did not start the stack: $(on3 "$V3" 'tail -3 ~/compose.log' | tr '\n' ' ')"
+		echo "  starting the same compose file with Compose v2 instead"
+		on3 "$V3" 'cd ~/bitwarden_gcloud && docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:$PWD" -w="$PWD" docker compose up -d >/dev/null 2>&1' || true
+	fi
 	[ "$V3_VW" = - ] || on3 "$V3" 'docker stop watchtower >/dev/null 2>&1; true' >/dev/null
 	cv() { on3 "$V3" "docker run --rm -i --network container:bitwarden curlimages/curl:8.11.1 $1"; }
 	v3alive() { [ "$(cv '-s -o /dev/null -w %{http_code} http://localhost:80/alive')" = 200 ]; }
