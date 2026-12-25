@@ -42,7 +42,7 @@ permissions:
 # GitHub keeps one waiting run per group, so a burst of pushes to master can
 # skip a publish in between; the next push or the weekly run catches up.
 concurrency:
-  group: v4-${{ github.ref }}-${{ github.event_name }}
+  group: v4-${{ github.ref }}-${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: >-
     ${{ (github.event_name == 'push' || github.event_name == 'pull_request') &&
     github.ref != 'refs/heads/master' && !startsWith(github.ref, 'refs/tags/') }}
