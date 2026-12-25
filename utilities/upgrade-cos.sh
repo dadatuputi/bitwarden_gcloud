@@ -359,6 +359,7 @@ on_vm "$INSTANCE" "set -e; cd $MOUNT/bitwarden_gcloud; \
 # rollback we can guarantee exists.
 LOCAL_BACKUP_DIR="${PWD}/bwgc-backups"
 mkdir -p "$LOCAL_BACKUP_DIR"
+chmod 700 "$LOCAL_BACKUP_DIR"
 REMOTE_BACKUP=$(on_vm "$INSTANCE" "ls -t $MOUNT/bitwarden_gcloud/bitwarden/backups/bw_backup_* 2>/dev/null | head -1" | tr -d '\r')
 if [ -n "$REMOTE_BACKUP" ]; then
 	gcloud compute scp "${SSH_USER:+$SSH_USER@}$INSTANCE:$REMOTE_BACKUP" "$LOCAL_BACKUP_DIR/" --zone "$ZONE"
