@@ -395,11 +395,14 @@ echo compute \$(curl -s -o /dev/null -w %{http_code} -H \"Authorization: Bearer 
 	expect "$(field list)" 403 "  but cannot list secrets"
 	expect "$(field add)" 403 "  or change its secret"
 	expect "$(field compute)" 403 "  and the cloud-platform scope gives it nothing beyond its two grants"
+	try "bwgc.sh env stores a long mail password" B env --instance "$I" set SMTP_USERNAME=v4test "SMTP_PASSWORD=v4-$ID-long-test-password" || true
+	try "  and the vault still starts" wait_for "the vault" 180 alive4 "$IP" || true
 	g secrets versions access latest --secret "$P-secrets" | sed -n 's/^[A-Z_]*=//p' | awk 'length >= 12' > "$WORK/vals"
 	if [ ! -s "$WORK/vals" ]; then fail "no secret on the disks" "no secret value of 12 characters or more to look for"
 	else expect "$(on4 "$I" 'sudo grep -rlsF -f /dev/stdin /mnt/disks/bwgc /var/lib/bwgc | head -3; echo searched' < "$WORK/vals")" searched "no secret on the disks"; fi
 	expect "$(on4 "$I" 'sudo stat -c %a:%u /run/bwgc-secrets')" 500:1000 "the secrets in memory are readable by the vault's user only"
 	expect "$(on4 "$I" 'sudo docker inspect vaultwarden --format "{{range .Config.Env}}{{println .}}{{end}}" | grep -c -e "^ADMIN_TOKEN=" -e "^SMTP_PASSWORD="')" 0 "  and docker's container config holds no secret value"
+	try "bwgc.sh env unsets them" B env --instance "$I" unset SMTP_USERNAME SMTP_PASSWORD || true
 
 	say "Restore"
 	r=$(printf '%s\n' "$REGISTER" | on4 "$I" "sudo docker exec -i vaultwarden sh -s $E2 623456 http://localhost:8080")

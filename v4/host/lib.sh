@@ -131,7 +131,13 @@ token() { # sets tok and proj: the vault account's access token and its project
 # bwgc.sh countries and the weekly Cloud Run job; bwgc.sh names the rules in
 # the instance's metadata.
 country_status() {
-	names=$(metadata instance/attributes/bwgc-country-rules) || return 0
+	r=$(curl -s --max-time 10 -H 'Metadata-Flavor: Google' -w '\n%{http_code}' \
+		http://169.254.169.254/computeMetadata/v1/instance/attributes/bwgc-country-rules || true)
+	case "$(printf '%s\n' "$r" | tail -1)" in
+	200) names=$(printf '%s\n' "$r" | sed '$d') ;;
+	404) return 0 ;;
+	*) echo "bwgc ? unreadable"; return 0 ;;
+	esac
 	token
 	for r in $names; do
 		c=${r%-1}; c=${c##*-}

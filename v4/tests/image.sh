@@ -94,13 +94,14 @@ check "restored: the first account is back" 'prelogin first@example.test | grep 
 check "restored: the second account is gone" '! prelogin second@example.test | grep -q 623456'
 check "restored: the attachment folder is back" '[ "$(docker run --rm -v "$T/data:/d:ro" --entrypoint sh "$IMG" -c "test -d /d/attachments/x && echo y")" = y ]'
 
-out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled \
+: > "$T/fw0"; chmod 0644 "$T/fw0"
+out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled \
 	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" -e SIGNUPS_ALLOWED=false "$IMG" bwgc check 2>&1 || true)
 check "check reports all good on a healthy host" '[ "$out" = "bwgc check: all good" ]'
-out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e DOMAIN=vault.test \
+out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e DOMAIN=vault.test \
 	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
 check "check flags open sign-ups" 'printf "%s" "$out" | grep -q "sign-ups are open: anyone who finds https://vault.test"'
-out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=117 -e UPDATE_STRATEGY= "$IMG" bwgc check 2>&1 || true)
+out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=117 -e UPDATE_STRATEGY= "$IMG" bwgc check 2>&1 || true)
 check "check flags an old COS and updates off" 'printf "%s" "$out" | grep -q "out of support" && printf "%s" "$out" | grep -q "automatic updates are off"'
 d() { date -u -d "@$(( $(date -u +%s) - $1 * 86400 ))" +%F; }
 fwcheck() { # fwcheck <status lines>: the weekly check with these firewall status lines
@@ -110,6 +111,20 @@ fwcheck() { # fwcheck <status lines>: the weekly check with these firewall statu
 		-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true
 }
 out=$(fwcheck "bwgc cn ranges=5515 checked=$(d 2) changed=$(d 30)")
+# As check.sh makes it before its chmod: 0600, owned by someone other than the check's uid 1000.
+mkdir -p "$T/fwp"; fwp=$(mktemp "$T/fwp/bwgc-fw.XXXXXX"); echo "bwgc cn ranges=5515 checked=$(d 2) changed=$(d 2)" > "$fwp"
+out=$(docker run --rm $hard --network none -v "$fwp:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e SIGNUPS_ALLOWED=false \
+	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
+check "check flags a status file its user cannot read, instead of staying quiet" '[ "$(id -u)" = 1000 ] || printf "%s" "$out" | grep -q "could not read the country block status"'
+chmod 0644 "$fwp"
+out=$(docker run --rm $hard --network none -v "$fwp:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e SIGNUPS_ALLOWED=false \
+	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
+check "  and reads it once check.sh makes it 0644" 'printf "%s" "$out" | grep -q "the address list for cn changed on $(d 2)"'
+out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e SIGNUPS_ALLOWED=false \
+	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
+check "check flags a host that hands it no status file" 'printf "%s" "$out" | grep -q "no country block status"'
+out=$(fwcheck "bwgc ? unreadable")
+check "check flags a host that could not read which rules to look at" 'printf "%s" "$out" | grep -q "could not read from its metadata which countries are blocked"' 
 check "check is quiet about a country list the weekly job checked and that did not change" '[ "$out" = "bwgc check: all good" ]'
 out=$(fwcheck "# countries: cn au
 1.0.0.0/24")

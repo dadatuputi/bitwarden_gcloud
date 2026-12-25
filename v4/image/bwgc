@@ -110,10 +110,14 @@ check() {
 	# /fw: one line per blocked country, from its first firewall rule:
 	# "bwgc cn ranges=N checked=DATE changed=DATE[ kept=DATE why]".
 	news=
+	if [ ! -e /fw ]; then add "the host handed the check no country block status (/fw); update the host with: bwgc.sh upgrade-os"
+	elif [ ! -r /fw ]; then add "the check could not read the country block status the host handed it (/fw)"
+	fi
 	while read -r w c rest; do
 		[ "$w" = bwgc ] || continue
 		v() { printf '%s\n' " $rest" | sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }
 		checked=$(v checked); changed=$(v changed)
+		[ "$c" != '?' ] || { add "the host could not read from its metadata which countries are blocked"; continue; }
 		[ -n "$checked" ] || { add "could not read the firewall rule of the country block for $c; if it was deleted, run bwgc.sh countries again"; continue; }
 		ck=$(date -u -d "$checked" +%s 2>/dev/null || echo 0)
 		[ "$(age_days "$ck")" -le 9 ] || add "the address list for $c was last refreshed on ${checked:-an unknown date}: the weekly Cloud Run job has stopped (see its log in the Cloud console, Cloud Run, Jobs)"
@@ -121,7 +125,7 @@ check() {
 		ch=$(date -u -d "$changed" +%s 2>/dev/null || echo 0)
 		[ "$(age_days "$ch")" -gt 7 ] || news="${news}- the address list for $c changed on $changed; the firewall now drops HTTPS from its $(v ranges) ranges
 "
-	done < "$( [ -r /fw ] && echo /fw || echo /dev/null)"
+	done < "$( [ -r /fw ] && echo /fw || echo /dev/null)"	# reported above
 
 	[ "${SIGNUPS_ALLOWED:-true}" = false ] || add "sign-ups are open: anyone who finds https://${DOMAIN:-the vault} can create an account. Once your accounts exist, run: bwgc.sh env set SIGNUPS_ALLOWED=false"
 

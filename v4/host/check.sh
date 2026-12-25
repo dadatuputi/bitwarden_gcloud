@@ -17,6 +17,7 @@ s=$(tr -d ' \n' < "$DATA/config.json" 2>/dev/null | sed -n 's/.*"signups_allowed
 [ -z "$s" ] || echo "SIGNUPS_ALLOWED=$s" >> "$mailenv"
 
 fw=$(mktemp "${BWGC_RUN:-/run}/bwgc-fw.XXXXXX")
+chmod 0644 "$fw"	# the job runs as uid 1000; the rules' descriptions are no secret
 country_status > "$fw"
 rc=0
 # shellcheck disable=SC2086,SC2046

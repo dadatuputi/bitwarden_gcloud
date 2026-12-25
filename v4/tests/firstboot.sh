@@ -47,7 +47,7 @@ exec)
 run)
 	shift; cmd=
 	while [ $# -gt 0 ]; do
-		case "$1" in *@sha256:*) shift; cmd="$*"; break ;; --env-file) cat "$2" > "$FB/envfile"; cat "$2" >> "$FB/envfiles" ;; -v) case "$2" in *:/fw:ro) cat "${2%%:*}" > "$FB/fw" ;; esac ;; esac
+		case "$1" in *@sha256:*) shift; cmd="$*"; break ;; --env-file) cat "$2" > "$FB/envfile"; cat "$2" >> "$FB/envfiles" ;; -v) case "$2" in *:/fw:ro) cat "${2%%:*}" > "$FB/fw"; ls -l "${2%%:*}" | cut -c1-10 > "$FB/fw-mode" ;; esac ;; esac
 		shift
 	done
 	case "$cmd" in
@@ -70,7 +70,8 @@ case "$*" in
 *secretmanager.googleapis.com*/bwgc-secrets/versions/latest:access*)
 	[ ! -e "$FB/sm-down" ] || exit 22
 	printf '{\n  "name": "x",\n  "payload": {\n    "data": "%s"\n  }\n}\n' "$(printf '# a comment\nSMTP_PASSWORD=s3 cret\nADMIN_TOKEN=t=x' | base64 | tr -d '\n')" ;;
-*instance/attributes/bwgc-country-rules*) [ -e "$FB/fw-rules" ] && echo "bwgc-block-cn-1 bwgc-block-ru-1 " ;;
+*instance/attributes/bwgc-country-rules*)
+	if [ -e "$FB/md-down" ]; then printf '\n000'; elif [ -e "$FB/fw-rules" ]; then printf 'bwgc-block-cn-1 bwgc-block-ru-1 \n200'; else printf 'not found\n404'; fi ;;
 *compute.googleapis.com/compute/v1/projects/p/global/firewalls/bwgc-block-cn-1?fields=description*)
 	printf '{\n  "description": "%s"\n}\n' "$(cat "$FB/fw-rules")" ;;
 *compute.googleapis.com/compute/v1/projects/p/global/firewalls/*) exit 22 ;;
@@ -158,7 +159,10 @@ check "  with the mail password from Secret Manager as a file, and no other secr
 echo "bwgc cn ranges=5515 checked=2026-12-20 changed=2026-12-13" > "$FB/fw-rules"
 check "  and it hands the check the status line of each blocked country, read from the rules the instance names" 'run_ check.sh && [ "$(cat "$FB/fw")" = "bwgc cn ranges=5515 checked=2026-12-20 changed=2026-12-13
 bwgc ru unreadable" ]'
-rm -f "$FB/fw-rules"
+check "  in a file the check's user (1000, not root) can read" '[ "$(cat "$FB/fw-mode")" = -rw-r--r-- ]'
+: > "$FB/md-down"
+check "  and says so when it cannot read which rules the instance names" 'run_ check.sh && [ "$(cat "$FB/fw")" = "bwgc ? unreadable" ]'
+rm -f "$FB/fw-rules" "$FB/md-down"
 printf '{\n  "signups_allowed": false,\n  "admin_token": "x"\n}\n' > "$MNT/data/config.json"
 check "the check takes the sign-up setting from the admin page, not the vault's other settings" 'run_ check.sh && [ "$(tail -1 "$FB/envfile")" = SIGNUPS_ALLOWED=false ] && ! grep -q admin_token "$FB/envfile"'
 rm -f "$MNT/data/config.json"
