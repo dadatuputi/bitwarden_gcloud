@@ -108,7 +108,7 @@ The job's account could still write any rule under that name, allow rules includ
 no other right and nothing else runs as it. The vault's Monday check then mails you:
 
 - that a country's list changed, and how many ranges it now has;
-- that the job kept the old rules because a list looked wrong (a range wider than /8, or more
+- that the job kept the old rules because a list looked wrong (one that covers half of all IPv4 addresses or more, or more
   than half again as many ranges as last time), with the reason;
 - that the job has not run for over 9 days.
 

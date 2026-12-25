@@ -288,11 +288,11 @@ cb_apply() { # cb_apply <codes> <target service account>: changes nothing unless
 		curl -fsS --max-time 60 "$CB_URL/$c-aggregated.zone" | tr -d '\r' | grep -E '^[0-9.]+/[0-9]+$' | sort > "$tmp/$c" || true
 		cb_rules "$c-" 'value(sourceRanges.list())' | tr ',;' '\n\n' | grep . | sort > "$tmp/$c.now" || true
 		now=$(wc -l < "$tmp/$c.now" | tr -d ' '); got=$(wc -l < "$tmp/$c" | tr -d ' ')
-		wide=$(awk -F/ '$2 < 8' "$tmp/$c" | head -1)
+		share=$(awk -F/ '{ n += 2 ^ (32 - $2) } END { printf "%d", n * 100 / 2 ^ 32 }' "$tmp/$c")
 		why=
 		# A broken list must not turn into a block on everyone.
 		if [ "$got" -eq 0 ]; then why="could not fetch the list for $c from $CB_URL"
-		elif [ -n "$wide" ]; then why="the list for $c holds $wide, wider than /8"
+		elif [ "$share" -ge 50 ]; then why="the list for $c covers $share% of all IPv4 addresses"
 		elif [ "$now" -gt 0 ] && [ "$got" -gt $((now * 3 / 2)) ] && [ -z "${BWGC_CB_FORCE:-}" ]; then
 			why="the list for $c grew from $now to $got ranges; to accept it, run bwgc.sh countries again with BWGC_CB_FORCE=1"
 		fi
@@ -332,6 +332,10 @@ cb_apply() { # cb_apply <codes> <target service account>: changes nothing unless
 cb_job() { # the weekly Cloud Run job's entry point
 	set -eu
 	gc() { gcloud --project "$PROJECT" --quiet "$@"; }
+	i=0
+	until gcloud auth print-access-token >/dev/null 2>&1; do
+		i=$((i + 1)); [ "$i" -lt 12 ] || break; sleep 5
+	done
 	cb_apply "$CODES" "$TARGET_SA"
 }
 # --- end of the country block ----------------------------------------------------

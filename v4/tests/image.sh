@@ -121,8 +121,8 @@ out=$(fwcheck "bwgc ru unreadable")
 check "check flags a block rule it cannot read" 'printf "%s" "$out" | grep -q "could not read the firewall rule of the country block for ru"'
 out=$(fwcheck "bwgc cn ranges=5515 checked=$(d 12) changed=$(d 40)")
 check "check flags a weekly job that has stopped" 'printf "%s" "$out" | grep -q "the address list for cn was last refreshed on $(d 12): the weekly Cloud Run job has stopped"'
-out=$(fwcheck "bwgc cn ranges=5515 checked=$(d 1) changed=$(d 40) kept=$(d 1) the list for cn holds 0.0.0.0/1, wider than /8")
-check "check flags a list the weekly job refused, with its reason" 'printf "%s" "$out" | grep -q "the weekly job kept the old firewall rules for cn: $(d 1) the list for cn holds 0.0.0.0/1, wider than /8"'
+out=$(fwcheck "bwgc cn ranges=5515 checked=$(d 1) changed=$(d 40) kept=$(d 1) the list for cn covers 50% of all IPv4 addresses")
+check "check flags a list the weekly job refused, with its reason" 'printf "%s" "$out" | grep -q "the weekly job kept the old firewall rules for cn: $(d 1) the list for cn covers 50% of all IPv4 addresses"'
 check "verify refuses a tag" '! docker run --rm --network none "$IMG" bwgc verify-bwgc ghcr.io/a/b:1 >/dev/null 2>&1'
 
 echo "$pass passed, $fail failed"

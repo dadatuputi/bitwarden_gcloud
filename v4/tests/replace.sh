@@ -153,6 +153,7 @@ case "$1 $2 $3" in
 	failing "job execute" && exit 1
 	cmd=$(sed -n 3p "$G/job")
 	( IFS=,; for kv in $(cat "$G/job.env"); do export "$kv"; done; unset IFS; sh -c "${cmd#-c,}" ) >> "$G/job.log" 2>&1 ;;
+"auth print-access-token ") failing token && exit 1; exit 0 ;;
 "run jobs delete") rm -f "$G/job" "$G/job.env" "$G/job.invoker" ;;
 "scheduler jobs describe") [ -e "$G/sched" ] ;;
 "scheduler jobs create"|"scheduler jobs update")
@@ -286,11 +287,12 @@ check "  that alone may change firewall rules, and the vault only read them" 'gr
 check "  both only on rules named bwgc-block-*" '[ "$(sort -u "$G/pbind.cond" | tr "\n" "|")" = "  resource.type != '"'compute.googleapis.com/Firewall'"' || resource.name.startsWith('"'projects/p/global/firewalls/bwgc-block-'"')|expression: >-|title: bwgc-block rules only|" ]'
 check "  and the instance names the rules for its weekly check" '[ "$(cat "$G/i/v4/md")" = "bwgc-country-rules=bwgc-block-cn-1 bwgc-block-au-1" ]'
 check "  and runs the job once, which works" '! grep -q WARNING "$T/out" && grep -q "the firewall drops HTTPS from cn" "$G/job.log"'
+check "  and waits for its account's token when the metadata server is not ready yet" 'rm -f "$G/failed" && FAIL_AT=token gcloud run jobs execute bwgc-countries --region us-east1 && [ -e "$G/failed" ]'
 printf '1.0.0.0/24\n2.0.0.0/16\n5.0.0.0/16\n' > "$Z/cn-aggregated.zone"; sed -i "s/changed=[0-9-]*/changed=2000-01-01/" "$F/bwgc-block-au-1"
 check "the weekly job takes up a list that moved on" 'gcloud run jobs execute bwgc-countries --region us-east1 && [ "$(sed -n 2p "$F/bwgc-block-cn-1")" = "1.0.0.0/24,2.0.0.0/16,5.0.0.0/16" ] && [ "$(sed -n 3p "$F/bwgc-block-cn-1")" = "bwgc cn ranges=3 checked=$today changed=$today" ]'
 check "  and keeps the date of the last change for a list that did not" '[ "$(sed -n 3p "$F/bwgc-block-au-1")" = "bwgc au ranges=1 checked=$today changed=2000-01-01" ]'
 printf '0.0.0.0/1\n' > "$Z/cn-aggregated.zone"
-check "  but keeps the rules of a list that looks wrong, and says why on them" '! gcloud run jobs execute bwgc-countries --region us-east1 && [ "$(sed -n 2p "$F/bwgc-block-cn-1")" = "1.0.0.0/24,2.0.0.0/16,5.0.0.0/16" ] && [ "$(sed -n 3p "$F/bwgc-block-cn-1")" = "bwgc cn ranges=3 checked=$today changed=$today kept=$today the list for cn holds 0.0.0.0/1, wider than /8" ] && [ -e "$F/bwgc-block-au-1" ]'
+check "  but keeps the rules of a list that looks wrong, and says why on them" '! gcloud run jobs execute bwgc-countries --region us-east1 && [ "$(sed -n 2p "$F/bwgc-block-cn-1")" = "1.0.0.0/24,2.0.0.0/16,5.0.0.0/16" ] && [ "$(sed -n 3p "$F/bwgc-block-cn-1")" = "bwgc cn ranges=3 checked=$today changed=$today kept=$today the list for cn covers 50% of all IPv4 addresses" ] && [ -e "$F/bwgc-block-au-1" ]'
 printf '1.0.0.0/24\r\n2.0.0.0/16\r\n' > "$Z/cn-aggregated.zone"
 # shellcheck disable=SC2086
 check "a long list is split over rules of 4000 ranges" 'run countries --instance v4 $COMMON "cn ru" && [ "$(sed -n 2p "$F/bwgc-block-ru-1" | tr , "\n" | wc -l)" = 4000 ] && [ "$(sed -n 2p "$F/bwgc-block-ru-2" | tr , "\n" | wc -l)" = 500 ]'
@@ -309,7 +311,11 @@ check "  unless asked" 'BWGC_CB_FORCE=1 run countries --instance v4 $COMMON "cn 
 cp "$T/ru.keep" "$Z/ru-aggregated.zone"; BWGC_CB_FORCE=1 run countries --instance v4 $COMMON "cn ru" || true
 printf '0.0.0.0/0\n' > "$Z/xx-aggregated.zone"
 # shellcheck disable=SC2086
-check "a list with a range wider than /8 is not used" '! run countries --instance v4 $COMMON xx && grep -q "wider than /8" "$T/out" && [ -e "$F/bwgc-block-ru-1" ]'
+check "a list that covers half the internet or more is not used" '! run countries --instance v4 $COMMON xx && grep -q "covers 100% of all IPv4" "$T/out" && [ -e "$F/bwgc-block-ru-1" ]'
+printf '16.0.0.0/6\n3.0.0.0/8\n' > "$Z/us-aggregated.zone"
+# shellcheck disable=SC2086
+check "  but a big country's list with a /6, like the US one, is" 'run countries --instance v4 $COMMON us && [ "$(sed -n 2p "$F/bwgc-block-us-1")" = "16.0.0.0/6,3.0.0.0/8" ]'
+BWGC_CB_FORCE=1 run countries --instance v4 $COMMON "cn ru" || true
 # shellcheck disable=SC2086
 check "the block serves one instance: another one is refused" 'inst v4b RUNNING d2 203.0.113.8 "bwgc" && echo "TAG='"'bwgc'"'" > "$G/i/v4b/settings" && echo other@p.iam.gserviceaccount.com > "$G/i/v4b/sa" && ! run countries --instance v4b $COMMON cn && grep -q "one instance per project" "$T/out" && [ "$(sed -n 1p "$F/bwgc-block-cn-1")" = sa@p.iam.gserviceaccount.com ]'
 # shellcheck disable=SC2086

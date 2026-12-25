@@ -33,7 +33,7 @@ set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
 V4=$ROOT/v4
 REPO=dadatuputi/bitwarden_gcloud
-BRANCH=claude/project-thread-i6xzrc
+BRANCH=v4
 VW_OLD=ghcr.io/dani-garcia/vaultwarden@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191
 PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' CB_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL=''
 
@@ -121,10 +121,11 @@ cleanup() {
 	for f in $(g compute firewall-rules list --filter="name~^$P" --format='value(name)' 2>/dev/null); do
 		del "firewall rule" "$f" compute firewall-rules delete "$f"
 	done
-	for j in $(g scheduler jobs list --location "$REGION" --format='value(name.basename())' 2>/dev/null | grep "^$P" || true); do
+	apis=$(g services list --enabled --format='value(config.name)' 2>/dev/null || true)
+	for j in $(printf '%s\n' "$apis" | grep -qx cloudscheduler.googleapis.com && g scheduler jobs list --location "$REGION" --format='value(name.basename())' 2>/dev/null | grep "^$P" || true); do
 		del schedule "$j" scheduler jobs delete "$j" --location "$REGION"
 	done
-	for j in $(g run jobs list --region "$REGION" --format='value(metadata.name)' 2>/dev/null | grep "^$P" || true); do
+	for j in $(printf '%s\n' "$apis" | grep -qx run.googleapis.com && g run jobs list --region "$REGION" --format='value(metadata.name)' 2>/dev/null | grep "^$P" || true); do
 		del "Cloud Run job" "$j" run jobs delete "$j" --region "$REGION"
 	done
 	for m in "$SA_EMAIL:bwgcFirewallReader" "$CB_EMAIL:bwgcCountryBlock"; do
@@ -394,7 +395,9 @@ echo compute \$(curl -s -o /dev/null -w %{http_code} -H \"Authorization: Bearer 
 	expect "$(field list)" 403 "  but cannot list secrets"
 	expect "$(field add)" 403 "  or change its secret"
 	expect "$(field compute)" 403 "  and the cloud-platform scope gives it nothing beyond its two grants"
-	if on4 "$I" 'sudo grep -rqs SMTP_PASSWORD /mnt/disks/bwgc /var/lib/bwgc'; then fail "no secret on the disks"; else pass "no secret on the disks"; fi
+	g secrets versions access latest --secret "$P-secrets" | sed -n 's/^[A-Z_]*=//p' | awk 'length >= 12' > "$WORK/vals"
+	if [ ! -s "$WORK/vals" ]; then fail "no secret on the disks" "no secret value of 12 characters or more to look for"
+	else expect "$(on4 "$I" 'sudo grep -rlsF -f /dev/stdin /mnt/disks/bwgc /var/lib/bwgc | head -3; echo searched' < "$WORK/vals")" searched "no secret on the disks"; fi
 	expect "$(on4 "$I" 'sudo stat -c %a:%u /run/bwgc-secrets')" 500:1000 "the secrets in memory are readable by the vault's user only"
 	expect "$(on4 "$I" 'sudo docker inspect vaultwarden --format "{{range .Config.Env}}{{println .}}{{end}}" | grep -c -e "^ADMIN_TOKEN=" -e "^SMTP_PASSWORD="')" 0 "  and docker's container config holds no secret value"
 
@@ -459,27 +462,35 @@ EOF
 	expect "$out" "bwgc check: all good" "then the check finds nothing wrong"
 
 	say "Country block in VPC firewall rules"
-	here=$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^loc=//p')
-	if try "bwgc.sh countries blocks this machine's country (${here:-unknown}) and CN, a long list" B countries --instance "$I" "${here:-XX},cn"; then
-		cc=$(printf '%s' "$here" | tr A-Z a-z)
-		expect_in "$(g compute firewall-rules list --filter="name~^$P-block-$cc-" --format='value(name)')" "$P-block-$cc-1" "  as deny rules named for the country"
-		n=$(g compute firewall-rules list --filter="name~^$P-block-cn-" --format='value(sourceRanges.list())' | tr ',;' '\n\n' | grep -c . || true)
-		if [ "$n" -gt 4000 ]; then pass "  CN's $n ranges, over several rules"; else fail "  CN's ranges, over several rules" "got $n"; fi
+	today=$(date -u +%F)
+	desc() { g compute firewall-rules describe "$1" --format='value(description)' 2>/dev/null || true; }
+	try "bwgc.sh countries blocks CN, a long list" B countries --instance "$I" cn || true
+	n=$(g compute firewall-rules list --filter="name~^$P-block-cn-" --format='value(sourceRanges.list())' | tr ',;' '\n\n' | grep -c . || true)
+	if [ "$n" -gt 4000 ]; then pass "  CN's $n ranges, over several rules"; else fail "  CN's ranges, over several rules" "got $n"; fi
+	expect_in "$(desc "$P-block-cn-1")" "bwgc cn ranges=$n checked=$today" "  and the first CN rule carries its status line"
+	expect "$(g scheduler jobs describe "$P-countries" --location "$REGION" --format='value(schedule)' || true)" "17 3 * * 0" "Cloud Scheduler runs the refresh job weekly"
+	expect "$(g run jobs describe "$P-countries" --region "$REGION" --format='value(spec.template.spec.template.spec.serviceAccountName)' || true)" "$CB_EMAIL" "  as its own service account"
+	only="resource.type != 'compute.googleapis.com/Firewall' || resource.name.startsWith('projects/$PROJECT/global/firewalls/$P-block-')"
+	bind() { g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$1" --format="value($2)" || true; }
+	expect "$(bind "$CB_EMAIL" bindings.role)" "projects/$PROJECT/roles/bwgcCountryBlock" "  which holds only the country block role in the project"
+	expect "$(bind "$CB_EMAIL" bindings.condition.expression)" "$only" "  on rules named $P-block-* only"
+	expect "$(bind "$SA_EMAIL" bindings.role)" "projects/$PROJECT/roles/bwgcFirewallReader" "the vault's account may only read the block rules"
+	expect "$(bind "$SA_EMAIL" bindings.condition.expression)" "$only" "  on rules named $P-block-* only"
+	r2=$P-block-cn-2
+	if g compute firewall-rules delete "$r2" >/dev/null 2>&1; then pass "  (deleted $r2, for the job to make again)"; else fail "  (deleted $r2, for the job to make again)"; fi
+	try "the refresh job runs on Cloud Run" g run jobs execute "$P-countries" --region "$REGION" --wait || true
+	expect "$(g compute firewall-rules list --filter="name=$r2" --format='value(name)' || true)" "$r2" "  and creates a missing rule"
+	expect_in "$(desc "$P-block-cn-1")" "checked=$today changed=$today" "  and leaves the status line current"
+	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check' || true)
+	expect "$(printf '%s\n' "$out" | sed -n 1p)" "bwgc check: all good" "the weekly check finds the lists current"
+	expect_in "$out" "the address list for cn changed on $today" "  and reports the change"
+	here=$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^loc=//p' | tr A-Z a-z)
+	if [ -z "$here" ]; then
+		fail "this machine's country" "the Cloudflare trace gave none"
+	elif try "bwgc.sh countries adds this machine's country ($here)" B countries --instance "$I" "$here,cn"; then
+		expect_in "$(g compute firewall-rules list --filter="name~^$P-block-$here-" --format='value(name)')" "$P-block-$here-1" "  as deny rules named for the country"
 		try "HTTPS from a blocked country gets no answer" wait_for "HTTPS from here to be dropped" 180 blocked4 "$IP" || true
 		expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "port 80 still answers, for Let's Encrypt"
-		today=$(date -u +%F)
-		expect_in "$(g compute firewall-rules describe "$P-block-cn-1" --format='value(description)')" "bwgc cn ranges=$n checked=$today" "the first CN rule carries its status line"
-		expect "$(g scheduler jobs describe "$P-countries" --location "$REGION" --format='value(schedule)')" "17 3 * * 0" "Cloud Scheduler runs the refresh job weekly"
-		expect "$(g run jobs describe "$P-countries" --region "$REGION" --format='value(spec.template.spec.template.spec.serviceAccountName)')" "$CB_EMAIL" "  as its own service account"
-		roles=$(g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$SA_EMAIL" --format='value(bindings.role)')
-		expect "$roles" "projects/$PROJECT/roles/bwgcFirewallReader" "  and the vault's account may only read the block rules"
-		cond=$(g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$CB_EMAIL" --format='value(bindings.condition.expression)')
-		expect_in "$cond" "projects/$PROJECT/global/firewalls/$P-block-" "  and the job's account may change only rules named $P-block-*"
-		try "the refresh job runs on Cloud Run" g run jobs execute "$P-countries" --region "$REGION" --wait || true
-		expect_in "$(g compute firewall-rules describe "$P-block-cn-1" --format='value(description)')" "checked=$today changed=$today" "  and leaves the status line current"
-		out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
-		expect "$(printf '%s\n' "$out" | sed -n 1p)" "bwgc check: all good" "  and the weekly check finds them current"
-		expect_in "$out" "the address list for cn changed on $today" "  and reports the change"
 	fi
 	try "bwgc.sh countries off" B countries --instance "$I" off || true
 	expect "$(g compute firewall-rules list --filter="name~^$P-block-" --format='value(name)')" "" "  which removes every block rule"

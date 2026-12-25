@@ -115,4 +115,6 @@ which fails the run if anything is left behind.
 To take it away: `gcloud iam workload-identity-pools delete github-v4 --location global`
 and `gcloud iam service-accounts delete` for `v4-gce-ci@bwgc-e2e.iam.gserviceaccount.com` and
 `v4-gce-inst@bwgc-e2e.iam.gserviceaccount.com` and `v4-gce-cb@bwgc-e2e.iam.gserviceaccount.com`, then remove the project
-bindings for `v4-gce-ci`.
+bindings for `v4-gce-ci` and delete the two custom roles with
+`gcloud iam roles delete bwgcCountryBlock --project bwgc-e2e` and the same for `bwgcFirewallReader`.
+A Mac run leaves both roles in place too, since a deleted custom role keeps its name for 37 days.
