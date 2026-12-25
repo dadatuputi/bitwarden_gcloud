@@ -598,7 +598,9 @@ else docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:$PWD"
 	[ "$V3_VW" = - ] || on3 "$V3" 'docker stop watchtower >/dev/null 2>&1; true' >/dev/null
 	cv() { on3 "$V3" "docker run --rm -i --network container:bitwarden curlimages/curl:8.11.1 $1"; }
 	v3alive() { [ "$(cv '-s -o /dev/null -w %{http_code} http://localhost:80/alive')" = 200 ]; }
-	prelogin3() { printf '{"email":"%s"}' "$1" | cv "-s -X POST http://localhost:80/api/accounts/prelogin -H Content-Type:application/json -d @-"; }
+	# Vaultwarden 1.33 moved these from /api to /identity; old ones have only /api.
+	prelogin3() { printf '{"email":"%s"}' "$1" | cv "-sf -X POST http://localhost:80/identity/accounts/prelogin -H Content-Type:application/json -d @-" \
+		|| printf '{"email":"%s"}' "$1" | cv "-s -X POST http://localhost:80/api/accounts/prelogin -H Content-Type:application/json -d @-"; }
 	must "v3 vault up" wait_for "the v3 vault" 600 v3alive
 	V3_PW=$(on3 "$V3" 'docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" | sed -n "s/^SMTP_PASSWORD=//p"')
 	if [ "$V3_PW" = "$SMTP_PW" ]; then pass "v3 container has the awkward password"
@@ -606,10 +608,13 @@ else docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD:$PWD"
 	else fail "v3 container has a mail password"; fi
 	echo "  v3 runs $(on3 "$V3" 'docker inspect bitwarden --format {{.Config.Image}}')"
 	E3=c-$ID@example.test
-	r=$(cv "-s -o /dev/null -w %{http_code} -X POST http://localhost:80/api/accounts/register -H Content-Type:application/json -d @-" <<EOF
+	r=$(printf '%s\n' "$REGISTER" | on3 "$V3" "docker run --rm -i --network container:bitwarden --entrypoint sh curlimages/curl:8.11.1 -s $E3 634567 http://localhost:80")
+	if [ "$r" != 200 ]; then
+		r=$(cv "-s -o /dev/null -w %{http_code} -X POST http://localhost:80/api/accounts/register -H Content-Type:application/json -d @-" <<EOF
 {"name":"t","email":"$E3","masterPasswordHash":"fixture-not-a-hash-0000000000000000","masterPasswordHint":null,"key":"2.fx|fx|fx","kdf":0,"kdfIterations":634567,"keys":{"publicKey":"fx","encryptedPrivateKey":"2.fx|fx|fx"}}
 EOF
 )
+	fi
 	expect "$r" 200 "v3 account registered"
 	v3data() { on3 "$V3" 'docker inspect bitwarden --format "{{range .Mounts}}{{if eq .Destination \"/data\"}}{{.Source}}{{end}}{{end}}"'; }
 	DATA3=$(v3data)
@@ -654,10 +659,11 @@ EOF
 	expect "$(g secrets versions access latest --secret "$P-secrets" | sed -n 's/^SMTP_PASSWORD=//p')" "$V3_PW" "migrated: the awkward password is in Secret Manager byte for byte"
 	g compute instances describe "$M4" --zone "$ZONE" --format='value(metadata.items.vault-settings)' > "$WORK/vs-m4"
 	expect "$(grep -c '^SMTP_PASSWORD=' "$WORK/vs-m4")" 0 "  and not in vault-settings"
-	expect "$(on4 "$M4" 'sudo grep -rlsF -f /dev/stdin /mnt/disks/bwgc; echo searched' <<EOF
+	# The old checkout stays on a v3 data disk for rollback, .env and all.
+	expect "$(on4 "$M4" 'sudo grep -rlsF --exclude-dir=bitwarden_gcloud -f /dev/stdin /mnt/disks/bwgc; echo searched' <<EOF
 $V3_PW
 EOF
-)" searched "  or on the disk"
+)" searched "  or on the disk outside the old checkout"
 	expect "$(on4 "$M4" 'sudo docker exec vaultwarden cat /run/secrets/SMTP_PASSWORD')" "$V3_PW" "migrated: vaultwarden reads the same password from its file"
 	expect "$(grep '^DOMAIN=' "$WORK/vs-m4")" "DOMAIN=$DOMAIN" "migrated: the domain carried over into vault-settings"
 	expect "$(grep -c '^SMTP_HOST=.' "$WORK/vs-m4")" 1 "migrated: the mail settings too"

@@ -92,6 +92,14 @@ the old instance. Until you do, its boot disk counts against the free 30 GB.
 gcloud compute instances delete bitwarden --zone ZONE
 ```
 
+From v3.0 on, the old checkout also stays on the data disk for rollback, and its `.env` still holds
+your secrets. Once the old instance is gone, delete it:
+
+```sh
+gcloud compute ssh bitwarden-v4 --zone ZONE --tunnel-through-iap \
+    --command 'sudo rm -rf /mnt/disks/bwgc/bitwarden_gcloud'
+```
+
 ## How it was tested
 
 - In CI, on every change: the check and the conversion run against each version of
