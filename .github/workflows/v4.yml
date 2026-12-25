@@ -232,7 +232,7 @@ jobs:
             printf '%s' "$PEEK" | grep -Eqx 'bwgctest-v4-[a-z0-9]+-week' || { echo "peek takes bwgctest-v4-ID-week" >&2; exit 1; }
             v4/bwgc.sh status --project bwgc-e2e --zone us-east1-b --account "$SA" --instance "$PEEK"
             gcloud --project bwgc-e2e --account "$SA" --quiet compute ssh "$PEEK" --zone us-east1-b --tunnel-through-iap \
-              --command 'sudo journalctl --no-pager -o short-iso -b -5 2>/dev/null | grep -E "bwgc: |Reboot|reboot|Started vaultwarden|Started bwgc\." | tail -200; sudo journalctl --list-boots --no-pager' -- -o LogLevel=ERROR
+              --command 'sudo journalctl --no-pager -o short-iso --since -8d | grep -E "bwgc: |Reboot|reboot|Started vaultwarden|Started bwgc\." | tail -200; sudo journalctl --list-boots --no-pager' -- -o LogLevel=ERROR
             exit 0
           fi
           printf '%s' "$IMAGES" | base64 -d > "$RUNNER_TEMP/images.env"
