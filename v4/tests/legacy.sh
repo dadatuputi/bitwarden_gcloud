@@ -122,7 +122,7 @@ PY
 		pv() { sed -n "s/^$1 //p" "$W/probe"; }
 		check "it sees a $kind install" '[ "$(pv KIND)" = $kind ]'
 		check "it reads the domain" '[ "$(pv DOMAIN)" = vault.example.test ]'
-		[ "$tun" = 1 ] || check "it reads the certificate email" '[ "$(pv EMAIL)" = me@example.test ]'
+		check "it reads the certificate email" '[ "$(pv EMAIL)" = me@example.test ]'
 		[ "$tun" = 0 ] || check "it sees the tunnel" 'grep -qx TUNNEL "$W/probe"'
 		pv SECRETS | base64 -d > "$W/secrets"
 		check "the admin token goes to Secret Manager" 'grep -qx ADMIN_TOKEN=admintok "$W/secrets"'

@@ -532,12 +532,12 @@ create_instance() { # create_instance <name> <extra metadata k=v,...>
 	echo "created $1 on $IMAGE_FAMILY"
 }
 
-# A new install has no certificate until DNS points at it: Caddy answering on
-# port 80 and Vaultwarden healthy is enough then.
+# A new install, or one replacing a tunnel, has no certificate until DNS points
+# at it: Caddy answering on port 80 and Vaultwarden healthy is enough then.
 READY_HTTPS='healthy bwgc && echo 200'
 READY_HTTP='healthy vaultwarden && curl -s -o /dev/null -w "%{http_code}" --max-time 10 --resolve "$DOMAIN:80:127.0.0.1" "http://$DOMAIN/" | grep -q "^[23]" && echo 200'
 wait_ready() { # wait_ready <instance> [http]
-	ready=$READY_HTTPS; [ "${2:-}" != http ] || ready=$READY_HTTP
+	ready=$READY_HTTPS; [ "${2:-${READY_MODE:-}}" != http ] || ready=$READY_HTTP
 	printf 'waiting for %s' "$1"
 	i=0
 	while [ $i -lt "${BWGC_WAIT_TRIES:-60}" ]; do
@@ -790,6 +790,7 @@ if [ "$STAGE" = probe ]; then
 	domain=$(printf "%s\n" "$proxy_env" | sed -n "s/^DOMAIN=//p")
 	email=$(printf "%s\n" "$proxy_env" | sed -n "s/^EMAIL=//p")
 	[ -n "$domain" ] || domain=${v3domain:-}
+	[ -n "$email" ] || email=$(sed -n "s/^EMAIL=[\"'\'']*\([^\"'\'' ]*\).*/\1/p" $D/.env 2>/dev/null | tail -1)
 	countries=$(docker inspect countryblock --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^COUNTRIES=//p")
 	[ -z "$countries" ] || echo "COUNTRIES $countries"
 	echo "DOMAIN $domain"
@@ -872,9 +873,10 @@ cmd_migrate() {
 	probe=$(v3_run probe) || true
 	case "$probe" in *PROBED*) ;; *) v3_fail "$probe" ;; esac
 	pv() { printf '%s\n' "$probe" | sed -n "s/^$1 //p"; }
-	DOMAIN=$(pv DOMAIN); EMAIL=$(pv EMAIL); carried=$(pv COUNTRIES); kind=$(pv KIND); method=$(pv BACKUP_METHOD)
-	tunnel=0; printf '%s\n' "$probe" | grep -qx TUNNEL && tunnel=1
+	DOMAIN=$(pv DOMAIN); [ -n "$EMAIL" ] || EMAIL=$(pv EMAIL); carried=$(pv COUNTRIES); kind=$(pv KIND); method=$(pv BACKUP_METHOD)
+	tunnel=0; printf '%s\n' "$probe" | grep -qx TUNNEL && tunnel=1 && READY_MODE=http
 	[ -n "$DOMAIN" ] || die "could not read the domain from $INSTANCE"
+	[ -n "$EMAIL" ] || die "could not read the e-mail address for Let's Encrypt from $INSTANCE; pass --email"
 	ip=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
 	if [ "$kind" = boot-disk ]; then
 		[ -n "$DISK_NAME" ] || DISK_NAME=$new-data
