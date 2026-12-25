@@ -631,10 +631,10 @@ EOF
 
 	[ "$V3_TUNNEL" = 0 ] || COMMON="$COMMON --drop-tunnel"
 	say "A migration that fails after v3 is stopped puts v3 back"
-	# Compute Engine refuses an upper-case label key, so the create fails once
-	# v3 has been stopped and its disk and address moved.
+	# No such image family: only the instance create fails, once v3 has been
+	# stopped and its disk and address moved.
 	# shellcheck disable=SC2086
-	if B migrate --instance "$V3" --name "$P-migfail" $COMMON --labels "bwgctest=$ID,Bad=x" > "$WORK/migfail.log" 2>&1; then
+	if B migrate --instance "$V3" --name "$P-migfail" $COMMON --image-family cos-0-lts > "$WORK/migfail.log" 2>&1; then
 		fail "the forced migration failure exits non-zero"
 	else
 		pass "the forced migration failure exits non-zero"
