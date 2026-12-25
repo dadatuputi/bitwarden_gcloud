@@ -14,7 +14,8 @@ P=bwgc-e2e
 export CLOUDSDK_CORE_PROJECT=$P   # this shell only; the default project is unchanged
 gcloud services enable compute.googleapis.com iap.googleapis.com oslogin.googleapis.com \
   storage.googleapis.com iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com \
-  monitoring.googleapis.com secretmanager.googleapis.com run.googleapis.com cloudscheduler.googleapis.com
+  monitoring.googleapis.com secretmanager.googleapis.com run.googleapis.com cloudscheduler.googleapis.com \
+  cloudresourcemanager.googleapis.com
 gcloud iam service-accounts create v4-gce-ci --display-name "v4 Google Cloud test (GitHub Actions)"
 gcloud iam service-accounts create v4-gce-inst --display-name "v4 Google Cloud test instances (no project roles)"
 gcloud iam service-accounts create v4-gce-cb --display-name "v4 Google Cloud test country list refresh"
