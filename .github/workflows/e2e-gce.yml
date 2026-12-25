@@ -70,7 +70,7 @@ env:
 jobs:
   keepalive:
     if: github.event.schedule == '41 4 * * 1'
-    uses: dadatuputi/bwgc_workflows/.github/workflows/keepalive.yml@3e137f8ccf412d4784ed0d8b24ca77e6d73062d0 # v1.1.3
+    uses: dadatuputi/bwgc_workflows/.github/workflows/keepalive.yml@47746a179ab18ba227b0cf23ce348f639724d352 # v1.3.6
     permissions:
       contents: write
 
