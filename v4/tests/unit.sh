@@ -99,7 +99,7 @@ cat > "$T/bin/docker" <<EOF
 case "\$1 \$2" in
 "ps --format") exit 0 ;;
 "ps -aq") exit 0 ;;
-"inspect bitwarden") [ \$# -gt 2 ] && cat "$T/env.bitwarden"; exit 0 ;;
+"inspect bitwarden") case "\$*" in *Config.Env*) cat "$T/env.bitwarden" ;; *Config.Image*) echo vaultwarden/server:latest-alpine ;; esac; exit 0 ;;
 "inspect backup") cat "$T/env.backup"; exit 0 ;;
 "inspect proxy") cat "$T/env.proxy"; exit 0 ;;
 "inspect countryblock") printf 'COUNTRIES=CN AU\nTZ=UTC\n'; exit 0 ;;
@@ -110,8 +110,13 @@ EOF
 printf '#!/bin/sh\nexit 0\n' > "$T/bin/mountpoint"; cp "$T/bin/mountpoint" "$T/bin/systemctl"; cp "$T/bin/mountpoint" "$T/bin/chown"; cp "$T/bin/mountpoint" "$T/bin/sync"
 chmod +x "$T/bin"/*
 eval "$(sed -n "/^V3_CONVERT='/,/^'\$/p" "$V4/bwgc.sh")"
-printf 'DROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$V3_CONVERT" | sed "s#^M=/mnt/disks/bwgc;#M=$M;#; s#/var/lib/bwgc/compose.sh#/dev/null#" \
-	| PATH="$T/bin:$PATH" sh -s > "$T/convert.out" 2>&1 || true
+conv() { # conv <stage> <output>
+	printf 'STAGE=%s\nNEWDISK=nd\nDROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$1" "$V3_CONVERT" | sed "s#^M=/mnt/disks/bwgc\$#M=$M#; s#/var/lib/bwgc/compose.sh#/dev/null#" \
+		| PATH="$T/bin:$PATH" sh -s > "$2" 2>&1 || true
+}
+conv probe "$T/probe.out"
+check "v3 probe completes and changes nothing" 'grep -q PROBED "$T/probe.out" && grep -qx "KIND data-disk" "$T/probe.out" && [ ! -e "$M/data" ] && [ ! -e "$M/backups" ]'
+conv convert "$T/convert.out"
 check "v3 conversion completes" 'grep -q CONVERTED "$T/convert.out"'
 cat > "$T/want.secrets" <<'EOF'
 ADMIN_TOKEN=$argon2id$v=19$m=65540,t=3,p=4$abc$def
@@ -123,23 +128,21 @@ SIGNUPS_ALLOWED=false
 SHOW_PASSWORD_HINT=false
 ALERT_EMAIL=me@example.com
 EOF
-check "v3 settings keep allow-listed values byte for byte, and drop names with no value" 'sed -n "s/^SETTING //p" "$T/convert.out" | cmp -s "$T/want.env" -'
-check "  and pass its secrets out, byte for byte, for Secret Manager" 'sed -n "s/^SECRETS //p" "$T/convert.out" | base64 -d | cmp -s "$T/want.secrets" -'
+check "v3 settings keep allow-listed values byte for byte, and drop names with no value" 'sed -n "s/^SETTING //p" "$T/probe.out" | cmp -s "$T/want.env" -'
+check "  and pass its secrets out, byte for byte, for Secret Manager" 'sed -n "s/^SECRETS //p" "$T/probe.out" | base64 -d | cmp -s "$T/want.secrets" -'
 check "  leaving none on the disk" '! grep -rq "pa ss" "$M"'
-check "v3 domain and email are reported" 'grep -qx "DOMAIN vault.example.com" "$T/convert.out" && grep -qx "EMAIL me@example.com" "$T/convert.out"'
-check "v3 country list is reported for the firewall" 'grep -qx "COUNTRIES CN AU" "$T/convert.out"'
+check "v3 domain and email are reported" 'grep -qx "DOMAIN vault.example.com" "$T/probe.out" && grep -qx "EMAIL me@example.com" "$T/probe.out"'
+check "v3 country list is reported for the firewall" 'grep -qx "COUNTRIES CN AU" "$T/probe.out"'
 check "v3 data moved and linked back" '[ -f "$M/data/rsa_key.pem" ] && [ -L "$D/bitwarden" ]'
 check "v3 caddy certificates copied" '[ -f "$M/caddy/data/x/cert" ]'
 check "v3 backup has the db and keys" 'tar -tzf "$M"/backups/v3-before-v4-*.tar.gz | grep -qx db.sqlite3 && tar -tzf "$M"/backups/v3-before-v4-*.tar.gz | grep -q rsa_key.pem'
 check "v3 snapshot not left in data" '! ls "$M"/data/db_*.sqlite3 >/dev/null 2>&1'
 # Again on a disk whose v3 already runs from data/ (a failed migration put back).
 echo again > "$M/data/rsa_key.pem"
-printf 'DROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$V3_CONVERT" | sed "s#^M=/mnt/disks/bwgc;#M=$M;#; s#/var/lib/bwgc/compose.sh#/dev/null#" \
-	| PATH="$T/bin:$PATH" sh -s > "$T/convert2.out" 2>&1 || true
+conv convert "$T/convert2.out"
 check "v3 conversion runs again after a migration was put back" 'grep -q CONVERTED "$T/convert2.out" && [ "$(cat "$M/data/rsa_key.pem")" = again ] && [ -L "$D/bitwarden" ] && [ ! -e "$M/data/data" ]'
 rm "$D/bitwarden"; mkdir "$D/bitwarden"; cp "$M/data/db.sqlite3" "$D/bitwarden/"
-printf 'DROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$V3_CONVERT" | sed "s#^M=/mnt/disks/bwgc;#M=$M;#" \
-	| PATH="$T/bin:$PATH" sh -s > "$T/convert3.out" 2>&1 || true
+conv convert "$T/convert3.out"
 check "v3 conversion refuses when data/ exists beside a real v3 folder" 'grep -q ALREADY_CONVERTED "$T/convert3.out"'
 
 # --- vault-settings: merging and checking ----------------------------------------

@@ -52,14 +52,19 @@ printf '#!/bin/sh\ncd "%s" && BWGC_RESTART_POLICY=no docker compose -p bwgcv3tes
 chmod +x "$T/bin/"*
 eval "$(sed -n "/^V3_CONVERT='/,/^'\$/p" "$ROOT/v4/bwgc.sh")"
 # shellcheck disable=SC2154
-printf 'DROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$V3_CONVERT" \
-	| sed "s#^M=/mnt/disks/bwgc;#M=$M;#; s#/var/lib/bwgc/compose.sh#$T/compose.sh#; s#\$(docker ps -aq)#\$(docker ps -aq --filter label=com.docker.compose.project=bwgcv3test)#" \
-	| $S env PATH="$T/bin:$PATH" sh -s > "$T/convert.out" 2>&1 || true
+conv() { # conv <stage> <output>
+	printf 'STAGE=%s\nNEWDISK=\nDROP_TUNNEL=0\nDROP_BACKUP_METHOD=0\n%s' "$1" "$V3_CONVERT" \
+		| sed "s#^M=/mnt/disks/bwgc\$#M=$M#; s#/var/lib/bwgc/compose.sh#$T/compose.sh#; s#\$(docker ps -aq)#\$(docker ps -aq --filter label=com.docker.compose.project=bwgcv3test)#" \
+		| $S env PATH="$T/bin:$PATH" sh -s > "$2" 2>&1 || true
+}
+conv probe "$T/probe.out"
+check "the probe reads the install" 'grep -q PROBED "$T/probe.out" && grep -qx "KIND data-disk" "$T/probe.out"' || cat "$T/probe.out"
+conv convert "$T/convert.out"
 check "the conversion completes" 'grep -q CONVERTED "$T/convert.out"' || cat "$T/convert.out"
 bk=$(sed -n 's/^BACKUP //p' "$T/convert.out")
 check "the v3 containers are gone" '[ -z "$(docker ps -aq --filter label=com.docker.compose.project=bwgcv3test)" ]'
 check "the pre-migration backup holds the account" '$S tar -xzOf "$bk" db.sqlite3 > "$T/db" && python3 -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); sys.exit(0 if c.execute(\"select client_kdf_iter from users\").fetchall()==[(634567,)] else 1)" "$T/db"'
-sed -n 's/^SECRETS //p' "$T/convert.out" | base64 -d > "$T/secrets.env"
+sed -n 's/^SECRETS //p' "$T/probe.out" | base64 -d > "$T/secrets.env"
 check "the SMTP password goes out for Secret Manager, byte for byte" 'grep -qxF "SMTP_PASSWORD=$SMTP_PW" "$T/secrets.env"'
 check "  and stays off the disk" '! $S grep -rqF "$SMTP_PW" "$M/data" "$M/caddy" "$M/backups/"*.tar.gz 2>/dev/null'
 # vault-settings as bwgc.sh migrate builds it, checked as the host checks it.
@@ -67,8 +72,8 @@ die() { echo "$*" >&2; exit 1; }
 eval "$(sed -n '/^merge_settings() {/,/^}/p' "$ROOT/v4/bwgc.sh")"
 eval "$(sed -n '/^settings_problems() {/,/^}/p' "$ROOT/v4/host/lib.sh")"
 cp "$ROOT/v4/vault-settings.env" "$T/vs"
-{ printf 'DOMAIN=%s\nEMAIL=%s\n' "$(sed -n 's/^DOMAIN //p' "$T/convert.out")" "$(sed -n 's/^EMAIL //p' "$T/convert.out")"
-  sed -n 's/^SETTING //p' "$T/convert.out"; } | merge_settings set "$T/vs"
+{ printf 'DOMAIN=%s\nEMAIL=%s\n' "$(sed -n 's/^DOMAIN //p' "$T/probe.out")" "$(sed -n 's/^EMAIL //p' "$T/probe.out")"
+  sed -n 's/^SETTING //p' "$T/probe.out"; } | merge_settings set "$T/vs"
 check "v3's settings make a vault-settings the host accepts" 'settings_problems < "$T/vs"' || settings_problems < "$T/vs"
 check "  with its mail settings" 'grep -q "^SMTP_HOST=." "$T/vs"'
 check "the data belongs to uid 1000" '[ "$(stat -c %u "$M/data")" = 1000 ]'

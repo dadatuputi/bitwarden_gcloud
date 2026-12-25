@@ -76,6 +76,11 @@ jobs:
       - name: v3 stack with the Google Cloud test's settings
         run: v4/tests/v3-stack.sh
 
+      - name: Every earlier install, newest first
+        run: |
+          git fetch -q --unshallow --tags origin master 2>/dev/null || git fetch -q --tags origin master
+          v4/tests/legacy.sh v3.3.0
+
       - name: Build the image
         run: docker build --build-arg BWGC_VERSION=test-${{ github.sha }} -t bwgc-v4:test v4/image
 

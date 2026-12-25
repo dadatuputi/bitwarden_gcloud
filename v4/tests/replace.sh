@@ -98,11 +98,16 @@ case "$1 $2 $3" in
 	"sudo sh -s")
 		in=$(cat)
 		case "$in" in
-		*V3CONVERT_MARK*|*ALREADY_CONVERTED*)
-			failing convert && { echo "tar: write error"; exit 1; }
-			printf 'BACKUP /mnt/disks/bwgc/backups/v3-before-v4-x.tar.gz\nDOMAIN vault.example.com\nEMAIL me@example.com\nSETTING SIGNUPS_ALLOWED=false\n'
+		*STAGE=probe*V3CONVERT_MARK*)
+			printf 'KIND data-disk\nDATA /mnt/disks/bwgc/bitwarden_gcloud/bitwarden\nSIZE_KB 2048\nVW vaultwarden/server:latest-alpine\n'
+			[ ! -e "$G/v3-tunnel" ] || echo TUNNEL
+			printf 'DOMAIN vault.example.com\nEMAIL me@example.com\nSETTING SIGNUPS_ALLOWED=false\n'
 			echo "SECRETS $(printf 'ADMIN_TOKEN=tok\nSMTP_PASSWORD=p w\n' | base64 | tr -d '\n')"
-			[ ! -s "$G/v3-countries" ] || echo "COUNTRIES $(cat "$G/v3-countries")"; echo CONVERTED ;;
+			[ ! -s "$G/v3-countries" ] || echo "COUNTRIES $(cat "$G/v3-countries")"; echo PROBED ;;
+		*V3CONVERT_MARK*)
+			echo "$in" | grep -x 'DROP_TUNNEL=.' >> "$G/convert-flags"
+			failing convert && { echo "tar: write error"; exit 1; }
+			printf 'BACKUP /mnt/disks/bwgc/backups/v3-before-v4-x.tar.gz\n'; echo CONVERTED ;;
 		*'WANT='*)
 			printf '%s\n' "$in" | sed -n "s/^RESTART='\(..*\)'\$/restart/p" >> "$G/env-restarts-$n"
 			echo "the vault runs with these settings" ;;
@@ -343,6 +348,13 @@ echo "CN" > "$G/v3-countries"; : > "$G/fw-broken"
 # shellcheck disable=SC2086
 check "a block that fails to carry over still migrates, with a warning" 'run migrate --instance v3 --name v4 $COMMON && serves v4 && grep -q "did not carry over" "$T/out"'
 unset BWGC_CB_URL BWGC_CB_IMAGE
+world tunnel
+: > "$G/v3-tunnel"
+# shellcheck disable=SC2086
+check "a tunnel install stops a run without prompts, changing nothing" '! run migrate --instance v3 --name v4 $COMMON && grep -q "pass --drop-tunnel" "$T/out" && serves v3 && [ ! -e "$G/convert-flags" ]'
+check "  after saying what turning the tunnel off means" 'grep -q "A record to 203.0.113.7, proxy off" "$T/out"'
+# shellcheck disable=SC2086
+check "  and with --drop-tunnel it migrates" 'run migrate --instance v3 --name v4 $COMMON --drop-tunnel && serves v4 && grep -qx DROP_TUNNEL=1 "$G/convert-flags"'
 
 # --- mail setup ----------------------------------------------------------------------------
 mkdir -p "$T/od"; printf '#!/bin/sh\necho " 1000482913"\n' > "$T/od/od"; chmod +x "$T/od/od"

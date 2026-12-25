@@ -205,7 +205,12 @@ trap 'exit 130' INT TERM
 B() { cmd=$1; shift; ( cd "$WORK" && "$V4/bwgc.sh" "$cmd" --project "$PROJECT" --zone "$ZONE" --account "$ACCOUNT" --yes "$@" ); }
 on() { # on <instance> <command> [gcloud ssh flags]; stdin goes to the command
 	i=$1; c=$2; shift 2
-	if g compute ssh "$i" --zone "$ZONE" "$@" --command "$c" -- -o LogLevel=ERROR -o ConnectTimeout=30 > "$WORK/out" 2>"$WORK/err"; then s=0; else s=$?; fi
+	if [ -t 0 ]; then : > "$WORK/in"; else cat > "$WORK/in"; fi
+	for try in 1 2; do
+		if g compute ssh "$i" --zone "$ZONE" "$@" --command "$c" -- -o LogLevel=ERROR -o ConnectTimeout=30 < "$WORK/in" > "$WORK/out" 2>"$WORK/err"; then s=0; else s=$?; fi
+		[ "$s" -eq 255 ] && [ "$try" -eq 1 ] || break
+		echo "  (ssh to $i failed, once more: $(tail -1 "$WORK/err"))" >&2; sleep 10
+	done
 	tr -d '\r' < "$WORK/out"
 	return "$s"
 }

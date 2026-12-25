@@ -2,7 +2,7 @@
 # bitwarden_gcloud v4. Run from Cloud Shell, or anywhere gcloud is signed in.
 #
 #   bwgc.sh install    --domain vault.example.com --email you@example.com
-#   bwgc.sh migrate    --instance OLD          v3 data-disk install to v4
+#   bwgc.sh migrate    --instance OLD          any earlier install to v4
 #   bwgc.sh rollback   --instance NEW --to OLD  back to the v3 instance
 #   bwgc.sh restore    --instance NAME --from gs://BUCKET/OBJECT | FILE
 #   bwgc.sh upgrade-os --instance NAME         newest COS, newest host config
@@ -604,6 +604,8 @@ EOF
 # rollback. Once OLD is touched, any failure (a gcloud error, a NEW that never
 # turns healthy, an interrupt) runs recover from the EXIT trap: OLD gets its disk
 # and address back and is started, and the script still exits non-zero.
+# Installs from before cloud-init have no compose.sh; their containers restart on their own.
+V3_UP='if [ -f /var/lib/bwgc/compose.sh ]; then sudo sh /var/lib/bwgc/compose.sh pull -q; sudo sh /var/lib/bwgc/compose.sh up -d; else sudo docker start $(sudo docker ps -aq); fi'
 RECOVER='' OLD='' NEW='' OLD_V3=0 OLD_NATIP='' OLD_ACNAME='' OLD_STOPPED=0 DISK_MOVED=0 AC_MOVED=0 NEW_MADE=0
 
 unique_csv() { # unique_csv <list>... -> one comma-separated list, no repeats
@@ -623,8 +625,13 @@ recover() {
 	echo >&2
 	case "$RECOVER" in
 	v3-stack)
-		echo "bwgc.sh: FAILED. Starting the v3 containers on $OLD again." >&2
-		vm_old "$OLD" 'sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1 ;;
+		echo "bwgc.sh: FAILED. Starting the old containers on $OLD again." >&2
+		if [ -n "$NEW_DISK" ]; then
+			vm_old "$OLD" "sudo umount $MOUNT" >/dev/null 2>&1
+			gc compute instances detach-disk "$OLD" --disk "$NEW_DISK" --zone "$ZONE" >/dev/null 2>&1 \
+				&& echo "bwgc.sh: $NEW_DISK is detached and kept; delete it when you no longer need it." >&2
+		fi
+		vm_old "$OLD" "$V3_UP" >/dev/null 2>&1 ;;
 	replace)
 		echo "bwgc.sh: FAILED after $OLD was stopped. Putting $OLD back." >&2
 		if [ "$NEW_MADE" -eq 1 ]; then
@@ -654,7 +661,7 @@ recover() {
 	done
 	printf ' up\n' >&2
 	if [ "$OLD_V3" -eq 1 ] && [ "$RECOVER" = replace ]; then
-		vm_old "$OLD" 'sudo sh /var/lib/bwgc/compose.sh pull -q && sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1
+		vm_old "$OLD" "$V3_UP" >/dev/null 2>&1
 	fi
 	echo "bwgc.sh: $OLD serves the vault again." >&2
 	if [ "$NEW_MADE" -eq 1 ] && gc compute instances describe "$NEW" --zone "$ZONE" >/dev/null 2>&1; then
@@ -712,120 +719,211 @@ replace_instance() { # replace_instance <old> <new> <old-is-v3: 0|1> [extra meta
 # --- migrate -----------------------------------------------------------------
 V3_CONVERT='
 set -eu
-M=/mnt/disks/bwgc; D=$M/bitwarden_gcloud
-mountpoint -q $M && [ -f $D/docker-compose.yml ] && [ -f $D/.env ] || { echo "NOT_DATA_DISK"; exit 3; }
-moved=0
-if [ -e $M/data ]; then
-	[ -L $D/bitwarden ] && [ "$(readlink $D/bitwarden)" = ../data ] || { echo "ALREADY_CONVERTED"; exit 4; }
-	moved=1
-fi
-if docker ps --format "{{.Names}}" | grep -qx cloudflared || grep -q "^COMPOSE_FILE=.*tunnel" $D/.env; then
-	[ "$DROP_TUNNEL" = 1 ] || { echo "TUNNEL"; exit 5; }
-fi
-method=$(docker inspect backup --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^BACKUP=//p")
-case "$method" in email|rclone) [ "$DROP_BACKUP_METHOD" = 1 ] || { echo "BACKUP_METHOD $method"; exit 6; } ;; esac
+M=/mnt/disks/bwgc
+mnt() { docker inspect "$1" --format "{{range .Mounts}}{{if eq .Destination \"/data\"}}{{.Source}}{{end}}{{end}}" 2>/dev/null || true; }
 docker inspect bitwarden >/dev/null 2>&1 || { echo "NO_VAULT"; exit 7; }
-
-umask 077
-v3domain=
-keys=" ADMIN_TOKEN SIGNUPS_ALLOWED INVITATIONS_ALLOWED SHOW_PASSWORD_HINT SMTP_HOST SMTP_FROM SMTP_FROM_NAME SMTP_PORT SMTP_SECURITY SMTP_USERNAME SMTP_PASSWORD PUSH_ENABLED PUSH_INSTALLATION_ID PUSH_INSTALLATION_KEY PUSH_RELAY_URI PUSH_IDENTITY_URI YUBICO_CLIENT_ID YUBICO_SECRET_KEY YUBICO_SERVER ORG_CREATION_USERS TZ LOG_LEVEL DOMAIN "
-docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" > $M/.v3-env
-secrets=
-while IFS= read -r line; do
-	case "$line" in *=*) ;; *) continue ;; esac
-	k=${line%%=*}; v=${line#*=}
-	case "$keys" in *" $k "*) ;; *) continue ;; esac
-	[ -n "$v" ] || continue
-	case "$k" in *TOKEN|*PASSWORD|*KEY|*SECRET) secrets="$secrets$line
-" ;; DOMAIN) v3domain=${v#https://} ;; *) printf "SETTING %s\n" "$line" ;; esac
-done < $M/.v3-env
-echo "SECRETS $(printf "%s" "$secrets" | base64 | tr -d "\n")"
-alert=$(docker inspect backup --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^BACKUP_EMAIL_TO=//p")
-case "$alert" in *@*) case "$alert" in *"<"*) ;; *) printf "SETTING ALERT_EMAIL=%s\n" "$alert" ;; esac ;; esac
-rm -f $M/.v3-env
-proxy_env=$(docker inspect proxy --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null || true)
-domain=$(printf "%s\n" "$proxy_env" | sed -n "s/^DOMAIN=//p")
-email=$(printf "%s\n" "$proxy_env" | sed -n "s/^EMAIL=//p")
-[ -n "$domain" ] || domain=${v3domain:-}
-countries=$(docker inspect countryblock --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^COUNTRIES=//p")
-[ -z "$countries" ] || echo "COUNTRIES $countries"
-
-ts=$(date -u +%Y%m%dT%H%M%SZ)
-mkdir -p $M/backups
-docker exec bitwarden /vaultwarden backup >/dev/null
-snap=$(cd $D/bitwarden && ls -1 db_*.sqlite3 | tail -1)
-mv $D/bitwarden/$snap $M/backups/db.sqlite3
-set --
-for f in attachments sends config.json rsa_key.pem rsa_key.pub.pem rsa_key.der rsa_key.pub.der; do [ -e $D/bitwarden/$f ] && set -- "$@" $f; done
-tar -czf $M/backups/v3-before-v4-$ts.tar.gz -C $M/backups db.sqlite3 -C $D/bitwarden "$@"
-rm -f $M/backups/db.sqlite3
-echo "BACKUP $M/backups/v3-before-v4-$ts.tar.gz"
-
-systemctl stop bwgc-supervise.timer bwgc.service 2>/dev/null || true
-sh /var/lib/bwgc/compose.sh down --remove-orphans >/dev/null 2>&1 || true
-docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
-
-if [ $moved = 0 ]; then
-	mv $D/bitwarden $M/data
-	ln -s ../data $D/bitwarden
+moved=0
+if mountpoint -q $M && [ -f $M/bitwarden_gcloud/docker-compose.yml ]; then
+	KIND=data-disk; D=$M/bitwarden_gcloud; data=$D/bitwarden
+	if [ -e $M/data ]; then
+		[ -L $D/bitwarden ] && [ "$(readlink $D/bitwarden)" = ../data ] || { echo "ALREADY_CONVERTED"; exit 4; }
+		moved=1
+	fi
+else
+	mountpoint -q $M && { echo "MOUNT_BUSY"; exit 3; }
+	KIND=boot-disk; data=$(mnt bitwarden)
+	[ -n "$data" ] && [ -f "$data/db.sqlite3" ] || { echo "NO_DATA"; exit 8; }
+	D=$data
+	while [ "$D" != / ] && [ ! -f "$D/docker-compose.yml" ]; do D=$(dirname "$D"); done
 fi
-mkdir -p $M/caddy/data $M/caddy/config $M/caddy/custom
-[ -d $D/caddy/data ] && cp -a $D/caddy/data/. $M/caddy/data/
+tunnel=0
+if docker ps --format "{{.Names}}" | grep -qx cloudflared || grep -qs "^COMPOSE_FILE=.*tunnel" $D/.env; then tunnel=1; fi
+method=$(docker inspect backup --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^BACKUP=//p")
+case "$method" in email|rclone) ;; *) method= ;; esac
+
+if [ "$STAGE" = probe ]; then
+	echo "KIND $KIND"
+	echo "DATA $data"
+	echo "SIZE_KB $(du -sk "$data/" | cut -f1)"
+	echo "VW $(docker inspect bitwarden --format "{{.Config.Image}}")"
+	[ $tunnel = 0 ] || echo "TUNNEL"
+	[ -z "$method" ] || echo "BACKUP_METHOD $method"
+	edits=$(git -c safe.directory="*" -C "$D" status --porcelain --untracked-files=no 2>/dev/null | sed "s/^...//" | grep -vx "\.env" | tr "\n" " " || true)
+	[ -z "$edits" ] || echo "EDITS $edits"
+	umask 077
+	v3domain=
+	keys=" ADMIN_TOKEN SIGNUPS_ALLOWED INVITATIONS_ALLOWED SHOW_PASSWORD_HINT SMTP_HOST SMTP_FROM SMTP_FROM_NAME SMTP_PORT SMTP_SECURITY SMTP_USERNAME SMTP_PASSWORD PUSH_ENABLED PUSH_INSTALLATION_ID PUSH_INSTALLATION_KEY PUSH_RELAY_URI PUSH_IDENTITY_URI YUBICO_CLIENT_ID YUBICO_SECRET_KEY YUBICO_SERVER ORG_CREATION_USERS TZ LOG_LEVEL DOMAIN "
+	envf=$(mktemp)
+	docker inspect bitwarden --format "{{range .Config.Env}}{{println .}}{{end}}" > $envf
+	secrets=
+	while IFS= read -r line; do
+		case "$line" in *=*) ;; *) continue ;; esac
+		k=${line%%=*}; v=${line#*=}
+		case "$keys" in *" $k "*) ;; *) continue ;; esac
+		[ -n "$v" ] || continue
+		case "$k" in *TOKEN|*PASSWORD|*KEY|*SECRET) secrets="$secrets$line
+" ;; DOMAIN) v3domain=${v#https://} ;; *) printf "SETTING %s\n" "$line" ;; esac
+	done < $envf
+	rm -f $envf
+	echo "SECRETS $(printf "%s" "$secrets" | base64 | tr -d "\n")"
+	alert=$(docker inspect backup --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^BACKUP_EMAIL_TO=//p")
+	case "$alert" in *@*) case "$alert" in *"<"*) ;; *) printf "SETTING ALERT_EMAIL=%s\n" "$alert" ;; esac ;; esac
+	proxy_env=$(docker inspect proxy --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null || true)
+	domain=$(printf "%s\n" "$proxy_env" | sed -n "s/^DOMAIN=//p")
+	email=$(printf "%s\n" "$proxy_env" | sed -n "s/^EMAIL=//p")
+	[ -n "$domain" ] || domain=${v3domain:-}
+	countries=$(docker inspect countryblock --format "{{range .Config.Env}}{{println .}}{{end}}" 2>/dev/null | sed -n "s/^COUNTRIES=//p")
+	[ -z "$countries" ] || echo "COUNTRIES $countries"
+	echo "DOMAIN $domain"
+	echo "EMAIL $email"
+	echo PROBED
+	exit 0
+fi
+
+[ $tunnel = 0 ] || [ "$DROP_TUNNEL" = 1 ] || { echo "TUNNEL"; exit 5; }
+[ -z "$method" ] || [ "$DROP_BACKUP_METHOD" = 1 ] || { echo "BACKUP_METHOD $method"; exit 6; }
+umask 077
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+keep="db.sqlite3 db.sqlite3-wal attachments sends config.json rsa_key.pem rsa_key.pub.pem rsa_key.der rsa_key.pub.der"
+if [ $KIND = boot-disk ]; then
+	dev=/dev/disk/by-id/google-$NEWDISK
+	[ -b $dev ] || { echo "NO_NEW_DISK"; exit 9; }
+	if blkid $dev >/dev/null 2>&1; then echo "NEW_DISK_NOT_BLANK"; exit 9; fi
+	mkfs.ext4 -q -m 0 -E lazy_itable_init=0,lazy_journal_init=0,discard $dev
+	mkdir -p $M
+	mount $dev $M
+	run=$(docker ps -q)
+	[ -z "$run" ] || docker stop $run >/dev/null
+	mkdir -p $M/data $M/backups
+	cp -a "$data/." $M/data/
+	rm -f $M/data/db_*.sqlite3
+	pd=$(mnt proxy)
+	mkdir -p $M/caddy/data $M/caddy/config $M/caddy/custom
+	[ -z "$pd" ] || [ ! -d "$pd/caddy" ] || cp -a "$pd/." $M/caddy/data/
+	set --
+	for f in $keep; do [ -e $M/data/$f ] && set -- "$@" $f; done
+	tar -czf $M/backups/v3-before-v4-$ts.tar.gz -C $M/data "$@"
+else
+	mkdir -p $M/backups
+	docker exec bitwarden /vaultwarden backup >/dev/null
+	snap=$(cd $D/bitwarden && ls -1 db_*.sqlite3 | tail -1)
+	mv $D/bitwarden/$snap $M/backups/db.sqlite3
+	set --
+	for f in $keep; do [ $f = db.sqlite3 ] || [ $f = db.sqlite3-wal ] || [ ! -e $D/bitwarden/$f ] || set -- "$@" $f; done
+	tar -czf $M/backups/v3-before-v4-$ts.tar.gz -C $M/backups db.sqlite3 -C $D/bitwarden "$@"
+	rm -f $M/backups/db.sqlite3
+	systemctl stop bwgc-supervise.timer bwgc.service 2>/dev/null || true
+	sh /var/lib/bwgc/compose.sh down --remove-orphans >/dev/null 2>&1 || true
+	docker rm -f $(docker ps -aq) >/dev/null 2>&1 || true
+	if [ $moved = 0 ]; then
+		mv $D/bitwarden $M/data
+		ln -s ../data $D/bitwarden
+	fi
+	mkdir -p $M/caddy/data $M/caddy/config $M/caddy/custom
+	[ -d $D/caddy/data ] && cp -a $D/caddy/data/. $M/caddy/data/
+fi
+echo "BACKUP $M/backups/v3-before-v4-$ts.tar.gz"
 chown -R 1000:1000 $M/data $M/caddy $M/backups
 chmod 700 $M/data
 sync
-echo "DOMAIN $domain"
-echo "EMAIL $email"
 echo CONVERTED
 '
 
+v3_run() { # v3_run <stage> -> the conversion's output, CR stripped
+	printf 'STAGE=%s\nNEWDISK=%s\nDROP_TUNNEL=%s\nDROP_BACKUP_METHOD=%s\n%s' "$1" "$NEW_DISK" "$DROP_TUNNEL" "$DROP_BACKUP_METHOD" "$V3_CONVERT" \
+		| vm_old "$INSTANCE" 'sudo sh -s' 2>&1 | tr -d '\r'
+}
+v3_fail() { # v3_fail <output>
+	case "$1" in
+	*NO_VAULT*) die "$INSTANCE runs no container named bitwarden; start the old vault first" ;;
+	*NO_DATA*) die "could not find the bitwarden container's /data folder on $INSTANCE" ;;
+	*MOUNT_BUSY*) die "$INSTANCE has something mounted at $MOUNT that is not a bitwarden_gcloud install" ;;
+	*ALREADY_CONVERTED*) die "$MOUNT/data on $INSTANCE exists and is not what v3 runs on; look at the disk before retrying" ;;
+	*) printf '%s\n' "$1" >&2; die "the conversion failed; check $INSTANCE before retrying" ;;
+	esac
+}
+NEW_DISK=''
 cmd_migrate() {
 	need_zone
-	[ -n "$INSTANCE" ] || die "pass --instance (the v3 instance)"
+	[ -n "$INSTANCE" ] || die "pass --instance (the old instance)"
 	new=${NAME:-$INSTANCE-v4}
 	valid_name name "$new"; valid_name tag "$TAG"
 	status=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(status)') || die "no instance $INSTANCE in $ZONE"
 	[ "$status" = RUNNING ] || die "$INSTANCE is $status; start it first"
-	if [ -z "$DISK_NAME" ]; then
-		DISK_NAME=$(vm_old "$INSTANCE" 'src=$(findmnt -n -o SOURCE /mnt/disks/bwgc) || exit 0; for l in /dev/disk/by-id/google-*; do [ "$(readlink -f "$l")" = "$(readlink -f "$src")" ] && basename "$l" | sed "s/^google-//" && break; done; true') \
+	say "Looking at $INSTANCE"
+	probe=$(v3_run probe) || true
+	case "$probe" in *PROBED*) ;; *) v3_fail "$probe" ;; esac
+	pv() { printf '%s\n' "$probe" | sed -n "s/^$1 //p"; }
+	DOMAIN=$(pv DOMAIN); EMAIL=$(pv EMAIL); carried=$(pv COUNTRIES); kind=$(pv KIND); method=$(pv BACKUP_METHOD)
+	tunnel=0; printf '%s\n' "$probe" | grep -qx TUNNEL && tunnel=1
+	[ -n "$DOMAIN" ] || die "could not read the domain from $INSTANCE"
+	ip=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
+	if [ "$kind" = boot-disk ]; then
+		[ -n "$DISK_NAME" ] || DISK_NAME=$new-data
+		gc compute disks describe "$DISK_NAME" --zone "$ZONE" >/dev/null 2>&1 && die "disk $DISK_NAME already exists; pass --disk-name"
+		kb=$(pv SIZE_KB); gb=${DISK_SIZE%GB}
+		[ "$((${kb:-0} * 2))" -lt "$((gb * 1048576))" ] || die "the vault is $((kb / 1024)) MB; pass a --disk-size over twice that"
+		where="its boot disk; the vault is copied to a new data disk, $DISK_NAME ($DISK_SIZE)"
+	else
+		DISK_NAME=$(vm_old "$INSTANCE" 'src=$(findmnt -n -o SOURCE /mnt/disks/bwgc) || exit 0; for l in /dev/disk/by-id/google-*; do [ "$(readlink -f "$l")" = "$(readlink -f "$src")" ] && basename "$l" | sed "s/^google-//" && break; done; true' | tr -d '\r') \
 			|| die "could not reach $INSTANCE over ssh"
-		DISK_NAME=$(printf '%s' "$DISK_NAME" | tr -d '\r')
-		[ -n "$DISK_NAME" ] || die "$INSTANCE has nothing mounted at $MOUNT. A v3 install that keeps the vault on its boot disk moves to a data disk first: utilities/migrate-to-data-disk.sh"
+		[ -n "$DISK_NAME" ] || die "could not name the disk mounted at $MOUNT on $INSTANCE"
+		where="data disk $DISK_NAME, which moves to $new"
 	fi
 	[ -n "$IMAGE_FAMILY" ] || IMAGE_FAMILY=$(newest_cos_family)
 	[ -n "$IMAGE_FAMILY" ] || die "no cos-*-lts image found for $ZONE"
 	resolve_images
 	cat <<EOF
 
-Migrating $INSTANCE (v3) to $new (v4) in $PROJECT ($ZONE), data disk $DISK_NAME.
-  - a backup is taken on the data disk and downloaded here first
-  - $INSTANCE is stopped, not deleted: '$0 rollback' brings it back
-  - the country block moves to Google's firewall; fail2ban, ddclient and watchtower do not exist in v4
+Upgrading $INSTANCE to v4 as $new in $PROJECT ($ZONE).
+  vault      https://$DOMAIN, $(($(pv SIZE_KB) / 1024)) MB on $where
+  running    $(pv VW)
+  carried    settings: $(pv SETTING | sed 's/=.*//' | paste -sd ' ' -)
+             secrets, to Secret Manager: $(printf '%s' "$(pv SECRETS)" | base64 -d | sed 's/=.*//' | paste -sd ' ' -)
+             country block: ${carried:-none}
+  dropped    fail2ban, ddclient, watchtower (v4 updates itself)
+  backup     taken first and downloaded to ./bwgc-backups
+  old        $INSTANCE is stopped, not deleted: '$0 rollback' brings it back
 EOF
+	[ "$kind" = data-disk ] || echo "             as it is now; anything changed on v4 stays on $DISK_NAME"
+	edits=$(pv EDITS)
+	[ -z "$edits" ] || echo "  not carried, your own edits to: $edits"
+	if [ -n "$method" ]; then
+		echo "  backups    by $method end; v4 backs up to a Cloud Storage bucket"
+		[ "$ASSUME_YES" -eq 0 ] || [ "$DROP_BACKUP_METHOD" -eq 1 ] || die "$INSTANCE sends backups by $method; pass --drop-backup-method to accept"
+	fi
+	if [ "$tunnel" -eq 1 ]; then
+		cat <<EOF
+
+$INSTANCE serves the vault through a Cloudflare tunnel, which v4 does not have.
+The upgrade turns the tunnel off. Then:
+  - the vault answers on this server's own address, $ip, on ports 80 and 443,
+    open to the internet; Cloudflare Access rules no longer apply to it
+  - it is unreachable until DNS changes: in Cloudflare, replace the tunnel's
+    record for $DOMAIN with an A record to $ip, proxy off (DNS only)
+  - Google no longer bills the traffic to Cloudflare, which it charges with no
+    free allowance
+EOF
+		[ "$ASSUME_YES" -eq 0 ] || [ "$DROP_TUNNEL" -eq 1 ] || die "$INSTANCE uses a Cloudflare tunnel; pass --drop-tunnel to turn it off"
+	fi
 	confirm "Continue?"
+	DROP_TUNNEL=1 DROP_BACKUP_METHOD=1
 	say "Service account, bucket, secret, firewall"
 	ensure_sa; ensure_bucket; ensure_secret; ensure_firewall
 
+	OLD=$INSTANCE OLD_V3=1
+	if [ "$kind" = boot-disk ]; then
+		say "New data disk $DISK_NAME"
+		gc compute disks create "$DISK_NAME" --zone "$ZONE" --size "$DISK_SIZE" --type pd-standard \
+			${LABELS:+--labels "$LABELS"} >/dev/null
+		RECOVER=v3-stack NEW_DISK=$DISK_NAME
+		gc compute instances attach-disk "$INSTANCE" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null
+	fi
 	say "Converting the data on $INSTANCE"
-	OLD=$INSTANCE OLD_V3=1 RECOVER=v3-stack
-	out=$(printf 'DROP_TUNNEL=%s\nDROP_BACKUP_METHOD=%s\n%s' "$DROP_TUNNEL" "$DROP_BACKUP_METHOD" "$V3_CONVERT" \
-		| vm_old "$INSTANCE" 'sudo sh -s' 2>&1 | tr -d '\r')
-	case "$out" in
-	*CONVERTED*) ;;
-	*)
-		case "$out" in
-		*NOT_DATA_DISK*) RECOVER=; die "$INSTANCE is not a data-disk install; run utilities/migrate-to-data-disk.sh first" ;;
-		*ALREADY_CONVERTED*) RECOVER=; die "$MOUNT/data on $INSTANCE exists and is not what v3 runs on; look at the disk before retrying" ;;
-		*TUNNEL*) RECOVER=; die "$INSTANCE uses the Cloudflare tunnel, which v4 does not carry; pass --drop-tunnel to serve through Caddy instead" ;;
-		*BACKUP_METHOD*) RECOVER=; die "$INSTANCE sends backups by $(printf '%s' "$out" | sed -n 's/.*BACKUP_METHOD //p'); v4 backs up to a bucket. Pass --drop-backup-method to accept" ;;
-		*) printf '%s\n' "$out" >&2; die "the conversion failed; check $INSTANCE before retrying" ;;
-		esac ;;
-	esac
-	printf '%s\n' "$out" | grep -E '^(BACKUP|DOMAIN|EMAIL) '
-	DOMAIN=$(printf '%s\n' "$out" | sed -n 's/^DOMAIN //p')
-	EMAIL=$(printf '%s\n' "$out" | sed -n 's/^EMAIL //p')
-	carried=$(printf '%s\n' "$out" | sed -n 's/^COUNTRIES //p')
-	[ -n "$DOMAIN" ] || die "could not read the domain from $INSTANCE"
+	RECOVER=v3-stack
+	out=$(v3_run convert) || true
+	case "$out" in *CONVERTED*) ;; *) v3_fail "$out" ;; esac
+	printf '%s\n' "$out" | grep -E '^BACKUP '
 	bk=$(printf '%s\n' "$out" | sed -n 's/^BACKUP //p')
 	mkdir -p bwgc-backups
 	gc compute scp --zone "$ZONE" "$INSTANCE:$bk" bwgc-backups/ >/dev/null 2>&1 \
@@ -833,12 +931,12 @@ EOF
 	echo "downloaded bwgc-backups/$(basename "$bk")"
 
 	secret_edit set <<EOF
-$(printf '%s\n' "$out" | sed -n 's/^SECRETS //p' | base64 -d)
+$(pv SECRETS | base64 -d)
 EOF
 	new_settings
-	printf '%s\n' "$out" | sed -n 's/^SETTING //p' | merge_settings set "$VS"
+	pv SETTING | merge_settings set "$VS"
 	write_cloud_config
-	replace_instance "$INSTANCE" "$new" 1 "bwgc-replaces=$INSTANCE"
+	replace_instance "$INSTANCE" "$new" 1 "bwgc-replaces=$INSTANCE${NEW_DISK:+,bwgc-v3-boot-disk=1}"
 	rm -f "$CC" "$SETTINGS" "$VS"
 	ensure_uptime "$new" || echo "WARNING: the outage alert could not be set up" >&2
 	if [ -n "$carried" ]; then
@@ -849,11 +947,13 @@ EOF
 	cat <<EOF
 
 $new runs v4 on $DISK_NAME. $INSTANCE is stopped and keeps its boot disk.
-Log in from a client now. To go back to v3:
+Log in from a client now. To go back:
     $0 rollback --instance $new --to $INSTANCE --zone $ZONE
-When you are satisfied, delete the old instance:
+When you are satisfied, delete the old instance, whose boot disk counts
+against the free 30 GB:
     gcloud compute instances delete $INSTANCE --zone $ZONE
 EOF
+	[ "$tunnel" -eq 0 ] || echo "Remember the DNS change: an A record for $DOMAIN to $ip, proxy off."
 }
 
 # --- rollback to the v3 instance -----------------------------------------------
@@ -862,7 +962,12 @@ cmd_rollback() {
 	[ -n "$INSTANCE" ] && [ -n "$TO_INSTANCE" ] || die "pass --instance NEW --to OLD"
 	load_settings "$INSTANCE"
 	describe_old "$INSTANCE"; NEW=$TO_INSTANCE OLD_V3=0
-	confirm "Stop $INSTANCE and start $TO_INSTANCE on $DISK_NAME?"
+	bootcopy=$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --format='value(metadata.items.bwgc-v3-boot-disk)')
+	if [ "$bootcopy" = 1 ]; then
+		confirm "Stop $INSTANCE and start $TO_INSTANCE with the vault as it was before the upgrade? $DISK_NAME is kept."
+	else
+		confirm "Stop $INSTANCE and start $TO_INSTANCE on $DISK_NAME?"
+	fi
 	say "Moving $DISK_NAME back to $TO_INSTANCE"
 	RECOVER=replace
 	OLD_STOPPED=1; gc compute instances stop "$INSTANCE" --zone "$ZONE" >/dev/null
@@ -872,7 +977,7 @@ cmd_rollback() {
 		AC_MOVED=1; gc compute instances delete-access-config "$INSTANCE" --zone "$ZONE" --access-config-name "$OLD_ACNAME" >/dev/null
 		gc compute instances add-access-config "$TO_INSTANCE" --zone "$ZONE" --address "$OLD_NATIP" >/dev/null
 	fi
-	gc compute instances attach-disk "$TO_INSTANCE" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null
+	[ "$bootcopy" = 1 ] || gc compute instances attach-disk "$TO_INSTANCE" --disk "$DISK_NAME" --device-name "$DISK_NAME" --zone "$ZONE" >/dev/null
 	gc compute instances start "$TO_INSTANCE" --zone "$ZONE" >/dev/null
 	printf 'waiting for %s' "$TO_INSTANCE"
 	i=0
@@ -883,7 +988,7 @@ cmd_rollback() {
 	printf ' up\n'
 	RECOVER=
 	# The v3 instance's cached Vaultwarden may be older than the database v4 ran.
-	vm_old "$TO_INSTANCE" 'sudo sh /var/lib/bwgc/compose.sh pull -q && sudo sh /var/lib/bwgc/compose.sh up -d' >/dev/null 2>&1 \
+	vm_old "$TO_INSTANCE" "$V3_UP" >/dev/null 2>&1 \
 		|| echo "WARNING: could not pull the v3 images on $TO_INSTANCE" >&2
 	# v3 runs its own country block; v4's rules go.
 	for r in $(gc compute firewall-rules list --filter="name~^$TAG-block-" --format='value(name)' 2>/dev/null); do
@@ -912,7 +1017,7 @@ case "$NAME" in
 	rm -f /dev/shm/bwgc-age-key; mv $f.tar.gz $f ;;
 esac
 tar -xzf $f -C $M/data
-rm -f $f $M/data/db.sqlite3-wal $M/data/db.sqlite3-shm
+rm -f $f $M/data/db.sqlite3-shm
 chown -R 1000:1000 $M/data; chmod 700 $M/data
 systemctl start vaultwarden.service
 wait_healthy vaultwarden 150 || { echo "vaultwarden is not healthy after the restore" >&2; systemctl stop vaultwarden.service; exit 1; }
