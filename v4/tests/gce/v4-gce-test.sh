@@ -716,9 +716,11 @@ week() {
 	say "Week-long vault: $W4"
 	[ "$FAILED" -eq 0 ] || { echo "not starting the week: $FAILED checks failed"; return 0; }
 	g compute instances delete "$M4" --zone "$ZONE" --quiet >/dev/null 2>&1 || true
+	# The first upgrade pinned the newest Vaultwarden on this data disk; start older.
+	on3 "$V3" 'sudo rm -f /mnt/disks/bwgc/state/vaultwarden.digest /mnt/disks/bwgc/state/vaultwarden.prev' >/dev/null
 	# shellcheck disable=SC2086
 	must "bwgc.sh migrate onto an older Vaultwarden" B migrate --instance "$V3" --name "$W4" $COMMON \
-		--image "${WEEK%@*}:24h" --image-digest "$WEEK" --vaultwarden-digest "$VW_OLD" --vaultwarden-delay-days 3
+		--image "${WEEK%@*}:24h" --image-digest "$WEEK" --vaultwarden-digest "$VW_OLD" --vaultwarden-delay-days 3 --alert-email "$ACME_EMAIL"
 	must "the week's vault serves" wait_for "the vault" 300 alive4 "$IP3"
 	try "  with v3's Let's Encrypt certificate" real_cert "$DOMAIN" "$IP3" || true
 	out=$(printf '%s\n' "$PRELOGIN" | on4 "$W4" "sudo docker exec -i vaultwarden sh -s $E3 http://localhost:8080")
