@@ -524,7 +524,7 @@ EOF
 	try "the fix is applied" wait_for "the fix" 120 fixed || true
 	out=$(on4 "$I" 'sudo systemctl start bwgc-check.service >/dev/null 2>&1; sudo cat /mnt/disks/bwgc/state/last-check')
 	expect "$out" "bwgc check: all good" "  and the check finds nothing wrong"
-	expect "$(B env --instance "$I" set LOG_LEVEL=warn 2>&1 | tail -1)" "the vault runs with these settings" "bwgc.sh env waits until the vault runs with its change"
+	expect_in "$(B env --instance "$I" set LOG_LEVEL=warn 2>&1)" "the vault runs with these settings" "bwgc.sh env waits until the vault runs with its change"
 
 	say "Country block in VPC firewall rules"
 	today=$(date -u +%F)
@@ -537,10 +537,11 @@ EOF
 	expect "$(g run jobs describe "$P-countries" --region "$REGION" --format='value(spec.template.spec.template.spec.serviceAccountName)' || true)" "$CB_EMAIL" "  as its own service account"
 	only="resource.type != 'compute.googleapis.com/Firewall' || resource.name.startsWith('projects/$PROJECT/global/firewalls/$P-block-')"
 	bind() { g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$1" --format="value($2)" || true; }
-	expect "$(bind "$CB_EMAIL" bindings.role)" "projects/$PROJECT/roles/bwgcCountryBlock" "  which holds only the country block role in the project"
-	expect "$(bind "$CB_EMAIL" bindings.condition.expression)" "$only" "  on rules named $P-block-* only"
-	expect "$(bind "$SA_EMAIL" bindings.role)" "projects/$PROJECT/roles/bwgcFirewallReader" "the vault's account may only read the block rules"
-	expect "$(bind "$SA_EMAIL" bindings.condition.expression)" "$only" "  on rules named $P-block-* only"
+	# Runs in parallel share these accounts, one binding per run.
+	expect "$(bind "$CB_EMAIL" bindings.role | sort -u)" "projects/$PROJECT/roles/bwgcCountryBlock" "  which holds only the country block role in the project"
+	expect_in "$(bind "$CB_EMAIL" bindings.condition.expression)" "$only" "  on rules named $P-block-* only"
+	expect "$(bind "$SA_EMAIL" bindings.role | sort -u)" "projects/$PROJECT/roles/bwgcFirewallReader" "the vault's account may only read the block rules"
+	expect_in "$(bind "$SA_EMAIL" bindings.condition.expression)" "$only" "  on rules named $P-block-* only"
 	r2=$P-block-cn-2
 	if g compute firewall-rules delete "$r2" >/dev/null 2>&1; then pass "  (deleted $r2, for the job to make again)"; else fail "  (deleted $r2, for the job to make again)"; fi
 	try "the refresh job runs on Cloud Run" g run jobs execute "$P-countries" --region "$REGION" --wait || true

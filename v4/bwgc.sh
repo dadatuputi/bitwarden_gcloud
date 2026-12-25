@@ -467,7 +467,9 @@ country_firewall() { # country_firewall <instance> <cn,au | off>
 ensure_uptime() { # ensure_uptime <instance>
 	[ -n "$ALERT_TO" ] || { echo "no --alert-email: no outage alert set up"; return 0; }
 	# Set up only once the name reaches the vault, or every new install gets an alert.
-	if [ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 "https://$DOMAIN/alive" 2>/dev/null)" != 200 ]; then
+	# Through Google's public resolver too: this machine's may still hold a lookup made before the record existed.
+	if [ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 "https://$DOMAIN/alive" 2>/dev/null)" != 200 ] \
+		&& [ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 --doh-url https://dns.google/dns-query "https://$DOMAIN/alive" 2>/dev/null)" != 200 ]; then
 		echo "https://$DOMAIN/alive does not answer yet. Once your DNS record points at the vault, set up the"
 		echo "outage alert with: bwgc.sh status --instance $1 --alert-email $ALERT_TO"
 		return 0
