@@ -76,14 +76,14 @@ for a in v4-gce-inst v4-gce-cb; do
 done
 gcloud iam workload-identity-pools create github-v4 --location global \
   --display-name "bitwarden_gcloud v4.yml"
-gcloud iam workload-identity-pools providers create-oidc v4 --location global \
+gcloud iam workload-identity-pools providers create-oidc v4-gha --location global \
   --workload-identity-pool github-v4 --issuer-uri https://token.actions.githubusercontent.com \
   --attribute-mapping "google.subject=assertion.sub" \
   --attribute-condition "assertion.repository_id == '261331911' && assertion.workflow_ref == 'dadatuputi/bitwarden_gcloud/.github/workflows/v4.yml@refs/heads/v4' && assertion.event_name == 'workflow_dispatch'"
 gcloud iam service-accounts add-iam-policy-binding "$SA" --role roles/iam.workloadIdentityUser \
   --member "principalSet://iam.googleapis.com/projects/$N/locations/global/workloadIdentityPools/github-v4/*"
 gh variable set V4_GCE_PROVIDER -R dadatuputi/bitwarden_gcloud \
-  --body "projects/$N/locations/global/workloadIdentityPools/github-v4/providers/v4"
+  --body "projects/$N/locations/global/workloadIdentityPools/github-v4/providers/v4-gha"
 gh variable set V4_GCE_SA -R dadatuputi/bitwarden_gcloud --body "$SA"
 ```
 
