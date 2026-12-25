@@ -111,6 +111,7 @@ fwcheck() { # fwcheck <status lines>: the weekly check with these firewall statu
 		-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true
 }
 out=$(fwcheck "bwgc cn ranges=5515 checked=$(d 2) changed=$(d 30)")
+check "check is quiet about a country list the weekly job checked and that did not change" '[ "$out" = "bwgc check: all good" ]'
 # As check.sh makes it before its chmod: 0600, owned by someone other than the check's uid 1000.
 mkdir -p "$T/fwp"; fwp=$(mktemp "$T/fwp/bwgc-fw.XXXXXX"); echo "bwgc cn ranges=5515 checked=$(d 2) changed=$(d 2)" > "$fwp"
 out=$(docker run --rm $hard --network none -v "$fwp:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e SIGNUPS_ALLOWED=false \
@@ -124,11 +125,10 @@ out=$(docker run --rm $hard --network none -e HOST_VERSION=1 -e COS_MILESTONE=13
 	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" "$IMG" bwgc check 2>&1 || true)
 check "check flags a host that hands it no status file" 'printf "%s" "$out" | grep -q "no country block status"'
 out=$(fwcheck "bwgc ? unreadable")
-check "check flags a host that could not read which rules to look at" 'printf "%s" "$out" | grep -q "could not read from its metadata which countries are blocked"' 
-check "check is quiet about a country list the weekly job checked and that did not change" '[ "$out" = "bwgc check: all good" ]'
+check "check flags a host that could not read which rules to look at" 'printf "%s" "$out" | grep -q "could not read from its metadata which countries are blocked"'
 out=$(fwcheck "# countries: cn au
 1.0.0.0/24")
-check "  and about what an older host hands it" '[ "$out" = "bwgc check: all good" ]'
+check "check is quiet about what an older host hands it" '[ "$out" = "bwgc check: all good" ]'
 out=$(fwcheck "bwgc cn ranges=5515 checked=$(d 2) changed=$(d 2)
 bwgc ru ranges=8710 checked=$(d 2) changed=$(d 40)")
 check "check reports a list that changed this week, and only that one, without calling it a problem" 'printf "%s\n" "$out" | sed -n 1p | grep -qx "bwgc check: all good" && printf "%s" "$out" | grep -q "the address list for cn changed on $(d 2); the firewall now drops HTTPS from its 5515 ranges" && ! printf "%s" "$out" | grep -q "list for ru"'
