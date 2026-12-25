@@ -1,0 +1,39 @@
+{
+	http_port 8080
+	https_port 8443
+	admin off
+	skip_install_trust
+	servers {
+		protocols h1 h2
+	}
+	acme_ca {$ACME_CA:https://acme-v02.api.letsencrypt.org/directory}
+}
+
+{$DOMAIN} {
+	log {
+		output stderr
+		level {$LOG_LEVEL:WARN}
+	}
+
+	tls {$EMAIL}
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000;"
+		-Server
+		-X-Powered-By
+		-Last-Modified
+		-Via
+	}
+
+	import /etc/caddy/custom/*.caddy
+
+	reverse_proxy vaultwarden:8080 {
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+http:// {
+	abort
+}
