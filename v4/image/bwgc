@@ -79,6 +79,7 @@ check() {
 	fi
 
 	[ "${UPDATE_STRATEGY:-}" = update_enabled ] || add "COS automatic updates are off (cos-update-strategy is '${UPDATE_STRATEGY:-unset}')"
+	[ -z "${UPDATE_ENGINE+x}" ] || [ "$UPDATE_ENGINE" = active ] || add "COS update-engine is not running; if this VM was created with Secure Boot on, recreate it with 'bwgc.sh upgrade-os'"
 
 	if [ -n "${LAST_UPDATE_OK:-}" ]; then
 		d=$(age_days "$LAST_UPDATE_OK")

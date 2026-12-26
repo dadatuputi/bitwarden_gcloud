@@ -61,7 +61,7 @@ healthy on the backup, the previous data is put back.
 
 ## Move to a newer OS release
 
-COS updates within its release family by itself. Once a year or so, move to the next LTS family:
+COS updates within its release family by itself. After each update, Shielded VM integrity monitoring logs a late-boot validation failure in Cloud Logging, because it compares against the boot before the update. That is expected and changes nothing. The weekly check mails if COS's updater is not running. Once a year or so, move to the next LTS family:
 
 ```sh
 v4/bwgc.sh upgrade-os --instance bwgc --zone ZONE

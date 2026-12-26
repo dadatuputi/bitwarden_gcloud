@@ -109,6 +109,12 @@ out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 
 check "check reports settings the host did not apply" 'printf "%s" "$out" | grep -q "vault-settings metadata was not applied.*line 4: not KEY=value"'
 out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=117 -e UPDATE_STRATEGY= "$IMG" bwgc check 2>&1 || true)
 check "check flags an old COS and updates off" 'printf "%s" "$out" | grep -q "out of support" && printf "%s" "$out" | grep -q "automatic updates are off"'
+out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e UPDATE_ENGINE=active \
+	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" -e SIGNUPS_ALLOWED=false "$IMG" bwgc check 2>&1 || true)
+check "check is quiet when update-engine runs" '[ "$out" = "bwgc check: all good" ]'
+out=$(docker run --rm $hard --network none -v "$T/fw0:/fw:ro" -e HOST_VERSION=1 -e COS_MILESTONE=133 -e UPDATE_STRATEGY=update_enabled -e UPDATE_ENGINE=inactive \
+	-e LAST_UPDATE_OK="$(date -u +%s)" -e LAST_BACKUP_OK="$(date -u +%s)" -e SIGNUPS_ALLOWED=false "$IMG" bwgc check 2>&1 || true)
+check "check flags a stopped update-engine and says how to fix it" 'printf "%s" "$out" | grep -q "update-engine is not running; if this VM was created with Secure Boot on, recreate it with .bwgc.sh upgrade-os."'
 d() { date -u -d "@$(( $(date -u +%s) - $1 * 86400 ))" +%F; }
 fwcheck() { # fwcheck <status lines>: the weekly check with these firewall status lines
 	mkdir -p "$T/fw"; printf '%s\n' "$1" > "$T/fw/s"; chmod -R a+rX "$T/fw"
