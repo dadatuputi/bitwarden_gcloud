@@ -237,10 +237,15 @@ jobs:
             printf '%s' "$PEEK" | grep -Eqx 'bwgctest-v4-[a-z0-9]+-week' || { echo "peek takes bwgctest-v4-ID-week" >&2; exit 1; }
             if [ "$SB_OFF" = true ]; then
               gc() { gcloud --project bwgc-e2e --account "$SA" --quiet compute instances "$@" --zone us-east1-b; }
-              gc stop "$PEEK"
-              gc update "$PEEK" --no-shielded-secure-boot
-              gc start "$PEEK"
-              sleep 120
+              if [ "$(gc describe "$PEEK" --format='value(shieldedInstanceConfig.enableSecureBoot)')" = True ]; then
+                gc stop "$PEEK"
+                gc update "$PEEK" --no-shielded-secure-boot
+                gc start "$PEEK"
+                sleep 120
+              fi
+              # COS leaves its Secure Boot marker on the stateful partition; the VM was created with Secure Boot.
+              gcloud --project bwgc-e2e --account "$SA" --quiet compute ssh "$PEEK" --zone us-east1-b --tunnel-through-iap \
+                --command 'sudo rm -f /mnt/stateful_partition/.secure_boot && sudo systemctl start update-engine && sleep 20' -- -o LogLevel=ERROR
             fi
             v4/bwgc.sh status --project bwgc-e2e --zone us-east1-b --account "$SA" --instance "$PEEK"
             gcloud --project bwgc-e2e --account "$SA" --quiet compute ssh "$PEEK" --zone us-east1-b --tunnel-through-iap \
