@@ -34,6 +34,10 @@ on:
         description: Instead of testing, show the status and update log of this test VM (bwgctest-v4-ID-week)
         type: string
         default: ""
+      secure_boot_off:
+        description: With peek, stop the test VM, turn its Secure Boot off (6df9721) and start it again first
+        type: boolean
+        default: false
       week:
         description: With old=v3.3.0, acme and vm_image, keep the upgraded vault on a real certificate for the week-long test
         type: boolean
@@ -220,6 +224,7 @@ jobs:
           SA: ${{ vars.V4_GCE_SA }}
           CLEANUP: ${{ inputs.cleanup }}
           PEEK: ${{ inputs.peek }}
+          SB_OFF: ${{ inputs.secure_boot_off }}
           WEEK: ${{ inputs.week && needs.test.outputs.vm || '' }}
         run: |
           set -eu
@@ -230,6 +235,13 @@ jobs:
           [ -z "$CLEANUP" ] || exit 0
           if [ -n "$PEEK" ]; then
             printf '%s' "$PEEK" | grep -Eqx 'bwgctest-v4-[a-z0-9]+-week' || { echo "peek takes bwgctest-v4-ID-week" >&2; exit 1; }
+            if [ "$SB_OFF" = true ]; then
+              gc() { gcloud --project bwgc-e2e --account "$SA" --quiet compute instances "$@" --zone us-east1-b; }
+              gc stop "$PEEK"
+              gc update "$PEEK" --no-shielded-secure-boot
+              gc start "$PEEK"
+              sleep 120
+            fi
             v4/bwgc.sh status --project bwgc-e2e --zone us-east1-b --account "$SA" --instance "$PEEK"
             gcloud --project bwgc-e2e --account "$SA" --quiet compute ssh "$PEEK" --zone us-east1-b --tunnel-through-iap \
               --command 'sudo journalctl --no-pager -o short-iso --since -8d | grep -E "bwgc: |Reboot|reboot|Started vaultwarden|Started bwgc\." | tail -200; sudo journalctl --list-boots --no-pager; echo update-engine $(systemctl is-active update-engine); sudo timeout 120 update_engine_client --status 2>&1 | tail -8; echo update_engine_client rc=$?; sudo journalctl --no-pager -o short-iso --since -2d -u update-engine | tail -15' -- -o LogLevel=ERROR
