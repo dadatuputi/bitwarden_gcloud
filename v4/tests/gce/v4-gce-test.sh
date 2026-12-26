@@ -355,6 +355,7 @@ fresh() {
 	say "Host and containers"
 	cat > "$WORK/probe" <<'EOF'
 echo units $(systemctl is-active vaultwarden bwgc bwgc-firewall)
+echo ue $(systemctl is-active update-engine)
 echo timers $(systemctl is-active bwgc-update.timer bwgc-backup.timer bwgc-check.timer cos-update-reboot.timer)
 for c in vaultwarden bwgc; do
 	echo inspect-$c $(docker inspect $c --format '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}')
@@ -369,6 +370,7 @@ EOF
 	out=$(on4 "$I" 'sudo sh -s' < "$WORK/probe")
 	field() { printf '%s\n' "$out" | sed -n "s/^$1 //p"; }
 	expect "$(field units)" "active active active" "vaultwarden, bwgc and the firewall unit are active"
+	expect "$(field ue)" active "COS update-engine runs"
 	expect "$(field timers)" "active active active active" "update, backup, check and reboot timers are active"
 	expect "$(field inspect-vaultwarden)" "1000:1000 true [ALL] [no-new-privileges]" "vaultwarden: uid 1000, read-only, no capabilities"
 	expect "$(field inspect-bwgc)" "1000:1000 true [ALL] [no-new-privileges]" "bwgc: uid 1000, read-only, no capabilities"
@@ -392,7 +394,7 @@ EOF
 	expect "$(code "http://$IP:8080/")" 000 "nothing else reachable (8080)"
 
 	md=$(g compute instances describe "$I" --zone "$ZONE" --format='value(metadata.items.enable-oslogin,metadata.items.block-project-ssh-keys,metadata.items.cos-update-strategy,shieldedInstanceConfig.enableSecureBoot,serviceAccounts[0].email)' | tr '\t' ' ')
-	expect "$md" "TRUE TRUE update_enabled True $SA_EMAIL" "OS Login, no project keys, COS updates, Secure Boot, own service account"
+	expect "$md" "TRUE TRUE update_enabled False $SA_EMAIL" "OS Login, no project keys, COS updates, Secure Boot off (COS updates need it off), own service account"
 	roles=$(g projects get-iam-policy "$PROJECT" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$SA_EMAIL" --format='value(bindings.role)')
 	expect "$roles" "" "the instance's service account has no project roles"
 	addr=$(g compute addresses list --filter="address=$IP" --format='value(name)')

@@ -98,6 +98,7 @@ cat > "$T/bin/systemctl" <<EOF
 #!/bin/sh
 printf 'systemctl %s\n' "\$*" >> "\$FB/calls"
 [ "\$1:\$2" != restart:vaultwarden.service ] || rm -f "\$FB/vw-down"
+[ "\$*:\$(test -e "\$FB/ue-down" && echo d)" != "is-active -q update-engine:d" ] || exit 3
 case "\$1:\$2" in
 start:vaultwarden.service|restart:vaultwarden.service|start:bwgc.service|restart:bwgc.service)
 	sh "$T/lib/run.sh" pre "\${2%.service}" >> "\$FB/pre.log" 2>&1 ;;
@@ -209,6 +210,9 @@ check "  and says so when it cannot read which rules the instance names" 'run_ c
 rm -f "$FB/fw-rules" "$FB/md-down"
 printf '{\n  "signups_allowed": false,\n  "admin_token": "x"\n}\n' > "$MNT/data/config.json"
 check "the check takes the sign-up setting from the admin page, not the vault's other settings" 'run_ check.sh && [ "$(tail -1 "$FB/envfile")" = SIGNUPS_ALLOWED=false ] && ! grep -q admin_token "$FB/envfile"'
+touch "$FB/ue-down"; : > "$FB/calls"
+check "the check hears when COS update-engine is not running" 'run_ check.sh; called "UPDATE_STRATEGY=.*but update-engine is not running"'
+rm -f "$FB/ue-down"
 rm -f "$MNT/data/config.json"
 
 # --- updates -----------------------------------------------------------------------

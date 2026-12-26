@@ -8,6 +8,7 @@ lock
 milestone=$(sed -n 's/^VERSION=//p' /etc/os-release | tr -d '"')
 strategy=$(curl -sf --max-time 10 -H 'Metadata-Flavor: Google' \
 	http://metadata.google.internal/computeMetadata/v1/instance/attributes/cos-update-strategy 2>/dev/null || true)
+systemctl is-active -q update-engine || strategy="$strategy, but update-engine is not running"
 read_state() { cat "$STATE/$1" 2>/dev/null || true; }
 [ -d "$SECRETS" ] || fetch_secrets || true
 mailenv=$(mktemp "${BWGC_RUN:-/run}/bwgc-check.XXXXXX")

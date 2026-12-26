@@ -535,7 +535,7 @@ create_instance() { # create_instance <name> <extra metadata k=v,...>
 		--metadata "enable-oslogin=TRUE,block-project-ssh-keys=TRUE,cos-update-strategy=update_enabled,google-logging-enabled=false${2:+,$2}" \
 		--service-account "$SA" --scopes https://www.googleapis.com/auth/cloud-platform \
 		--tags "$TAGS" ${ADDRESS:+--address "$ADDRESS"} ${LABELS:+--labels "$LABELS"} \
-		--shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring >/dev/null
+		--no-shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring >/dev/null
 	echo "created $1 on $IMAGE_FAMILY"
 }
 
