@@ -97,7 +97,7 @@ check_unit() { # check_unit <unit> <repo:tag>
 	fi
 	if [ "$unit" = vaultwarden ] && [ "$BOOTSTRAP" -eq 0 ]; then
 		seen=$(first_seen "$new")
-		wait=$(( ${VW_DELAY_DAYS:-3} * 86400 - ($(now) - seen) ))
+		wait=$(( ${VW_DELAY_DAYS:-3} * 86400 - 43200 - ($(now) - seen) ))
 		if [ "$wait" -gt 0 ]; then
 			log "$new is new; adopting it in $(( (wait + 3599) / 3600 )) hours"
 			return 0

@@ -226,9 +226,9 @@ tag "$R:4" "$B2"
 
 tag "$VR:latest-alpine" "$V2"
 check "a new vaultwarden waits out the delay" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V1" ] && grep -q "adopting it in" "$T/out"'
-echo 0 > "$MNT/state/seen/$(printf %064d 2)"
+echo $(( $(date -u +%s) - 3 * 86400 + 3600 )) > "$MNT/state/seen/$(printf %064d 2)"
 echo "db on v1" > "$MNT/data/db.sqlite3"
-check "after the delay it is backed up and adopted" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V2" ] && grep -q "archived" "$T/out"'
+check "after the delay (on the third daily run, whatever the timer's random start) it is backed up and adopted" 'run_ update.sh && [ "$(st vaultwarden.digest)" = "$V2" ] && grep -q "archived" "$T/out"'
 check "  the restart it makes (run.sh pre) does not undo it" 'grep -q "systemctl restart vaultwarden" "$FB/calls" && ! ls "$MNT"/state/failed-update-* >/dev/null 2>&1 && [ ! -e "$MNT/state/vaultwarden.updating" ] && [ ! -e "$BWGC_RUN/bwgc-vaultwarden.adopting" ]'
 check "  and the copy taken before it is cleared" '[ ! -e "$MNT/state/precopy" ] && [ ! -e "$MNT/state/vaultwarden.updating" ]'
 
