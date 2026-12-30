@@ -11,7 +11,7 @@ locals {
   cb_repo = split(":", var.country_job_image)[0]
   cb_rtag = split(":", var.country_job_image)[1]
 
-  lookups = {
+  lookups = { for k, v in {
     bwgc = {
       token    = "https://ghcr.io/token?service=ghcr.io&scope=repository:${trimprefix(local.bwgc_repo, "ghcr.io/")}:pull"
       manifest = "https://ghcr.io/v2/${trimprefix(local.bwgc_repo, "ghcr.io/")}/manifests/${local.bwgc_tag}"
@@ -22,7 +22,7 @@ locals {
       manifest = "https://registry-1.docker.io/v2/${local.cb_repo}/manifests/${local.cb_rtag}"
       repo     = local.cb_repo
     }
-  }
+  } : k => v if k != "bwgc" || var.bwgc_initial == "" }
   accept = join(",", [
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -68,5 +68,7 @@ resource "terraform_data" "pin" {
 
 locals {
   bwgc_initial    = var.bwgc_initial != "" ? var.bwgc_initial : terraform_data.pin["bwgc"].output
+  bwgc_follow     = var.bwgc_image != "" ? var.bwgc_image : "${local.bwgc_repo}:${local.bwgc_tag}"
+  bwgc_signer_re  = var.bwgc_signer != "" ? var.bwgc_signer : local.bwgc_signer
   country_job_ref = terraform_data.pin["country_job"].output
 }

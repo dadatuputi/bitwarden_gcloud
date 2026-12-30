@@ -35,7 +35,7 @@ run "defaults" {
     error_message = "Secure Boot stops COS updates"
   }
   assert {
-    condition     = google_compute_instance.vault.service_account[0].email == google_service_account.vault.email
+    condition     = google_compute_instance.vault.service_account[0].email == google_service_account.vault[0].email
     error_message = "the vault does not run as its own account"
   }
   assert {
@@ -84,7 +84,7 @@ run "countries_and_alert" {
     error_message = "the country job can change more than its own rules"
   }
   assert {
-    condition     = google_project_iam_member.reader[0].member == "serviceAccount:${google_service_account.vault.email}"
+    condition     = google_project_iam_member.reader[0].member == "serviceAccount:${google_service_account.vault[0].email}"
     error_message = "the vault can't read the block rules for its check"
   }
   assert {
@@ -98,6 +98,40 @@ run "countries_and_alert" {
   assert {
     condition     = google_monitoring_notification_channel.mail[0].labels["email_address"] == "you@example.com"
     error_message = "the alert doesn't go to the install address"
+  }
+}
+
+run "existing_accounts" {
+  command   = apply
+  state_key = "existing"
+  variables {
+    name                      = "bwgctest-v4-x-fresh"
+    tag                       = "bwgctest-v4-x"
+    countries                 = ["cn"]
+    service_account           = "inst@p.iam.gserviceaccount.com"
+    countries_service_account = "cb@p.iam.gserviceaccount.com"
+    manage_apis               = false
+    manage_roles              = false
+    bwgc_image                = "ttl.sh/bwgctest-v4-x:a-24h"
+    bwgc_initial              = "ttl.sh/bwgctest-v4-x@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    bwgc_signer               = "^https://example$"
+  }
+
+  assert {
+    condition     = length(google_service_account.vault) + length(google_service_account.countries) + length(google_project_service.api) + length(google_project_iam_custom_role.block) + length(google_project_iam_custom_role.reader) == 0
+    error_message = "made an account, a role or an API change it was told to leave alone"
+  }
+  assert {
+    condition     = google_compute_instance.vault.service_account[0].email == "inst@p.iam.gserviceaccount.com" && google_cloud_run_v2_job.countries[0].template[0].template[0].service_account == "cb@p.iam.gserviceaccount.com"
+    error_message = "the given accounts are not used"
+  }
+  assert {
+    condition     = google_project_iam_member.block[0].role == "projects/p/roles/bwgcCountryBlock" && google_project_iam_member.reader[0].role == "projects/p/roles/bwgcFirewallReader"
+    error_message = "the existing roles are not granted"
+  }
+  assert {
+    condition     = !contains(keys(terraform_data.pin), "bwgc") && strcontains(google_compute_instance.vault.metadata["bwgc-settings"], "BWGC_IMAGE='ttl.sh/bwgctest-v4-x:a-24h'") && strcontains(google_compute_instance.vault.metadata["bwgc-settings"], "BWGC_SIGNER='^https://example$'")
+    error_message = "the image overrides are not used"
   }
 }
 

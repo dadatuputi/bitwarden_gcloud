@@ -172,3 +172,39 @@ variable "country_schedule" {
   type    = string
   default = "17 3 * * 0"
 }
+
+variable "service_account" {
+  description = "An existing account for the instance. Empty: create bwgc-vault."
+  type        = string
+  default     = ""
+}
+
+variable "countries_service_account" {
+  description = "An existing account for the country refresh job. Empty: create one."
+  type        = string
+  default     = ""
+}
+
+variable "manage_apis" {
+  description = "Turn on the APIs the install needs. false when they are on and the caller may not enable services."
+  type        = bool
+  default     = true
+}
+
+variable "manage_roles" {
+  description = "Create the two country block roles. false when they exist and the caller may only grant them."
+  type        = bool
+  default     = true
+}
+
+variable "bwgc_image" {
+  description = "The tag the host's updater follows. Empty: the release channel in release.env."
+  type        = string
+  default     = ""
+}
+
+variable "bwgc_signer" {
+  description = "Signer identity regex the host checks. Empty: the one in release.env."
+  type        = string
+  default     = ""
+}
