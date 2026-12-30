@@ -6,24 +6,26 @@ locals {
   cb_name  = "${var.tag}-countries"
   cb_code  = regex("(?s)# --- country block -+\n.*# --- end of the country block -+\n", file("${path.module}/../bwgc.sh"))
   cb_cond  = "resource.type != 'compute.googleapis.com/Firewall' || resource.name.startsWith('projects/${var.project}/global/firewalls/${var.tag}-block-')"
+  cb_sa    = var.countries_service_account != "" ? var.countries_service_account : one(google_service_account.countries[*].email)
+  cb_roles = { for k, r in { block = "bwgcCountryBlock", reader = "bwgcFirewallReader" } : k => "projects/${var.project}/roles/${r}" }
   cb_write = ["compute.firewalls.create", "compute.firewalls.delete", "compute.firewalls.get", "compute.firewalls.list", "compute.firewalls.update", "compute.networks.updatePolicy", "compute.globalOperations.get"]
 }
 
 resource "google_service_account" "countries" {
-  count        = local.cb_on ? 1 : 0
+  count        = local.cb_on && var.countries_service_account == "" ? 1 : 0
   account_id   = substr(local.cb_name, 0, 30)
   display_name = "bitwarden_gcloud weekly country list refresh"
 }
 
 resource "google_project_iam_custom_role" "block" {
-  count       = local.cb_on ? 1 : 0
+  count       = local.cb_on && var.manage_roles ? 1 : 0
   role_id     = "bwgcCountryBlock"
   title       = "bitwarden_gcloud country block"
   permissions = local.cb_write
 }
 
 resource "google_project_iam_custom_role" "reader" {
-  count       = local.cb_on ? 1 : 0
+  count       = local.cb_on && var.manage_roles ? 1 : 0
   role_id     = "bwgcFirewallReader"
   title       = "bitwarden_gcloud firewall reader"
   permissions = ["compute.firewalls.get"]
@@ -32,23 +34,25 @@ resource "google_project_iam_custom_role" "reader" {
 resource "google_project_iam_member" "block" {
   count   = local.cb_on ? 1 : 0
   project = var.project
-  role    = google_project_iam_custom_role.block[0].id
-  member  = "serviceAccount:${google_service_account.countries[0].email}"
+  role    = local.cb_roles.block
+  member  = "serviceAccount:${local.cb_sa}"
   condition {
     title      = "${var.tag}-block rules only"
     expression = local.cb_cond
   }
+  depends_on = [google_project_iam_custom_role.block]
 }
 
 resource "google_project_iam_member" "reader" {
   count   = local.cb_on ? 1 : 0
   project = var.project
-  role    = google_project_iam_custom_role.reader[0].id
+  role    = local.cb_roles.reader
   member  = "serviceAccount:${local.sa_email}"
   condition {
     title      = "${var.tag}-block rules only"
     expression = local.cb_cond
   }
+  depends_on = [google_project_iam_custom_role.reader]
 }
 
 resource "google_cloud_run_v2_job" "countries" {
@@ -61,7 +65,7 @@ resource "google_cloud_run_v2_job" "countries" {
 
   template {
     template {
-      service_account = google_service_account.countries[0].email
+      service_account = local.cb_sa
       max_retries     = 1
       timeout         = "900s"
       containers {
@@ -88,7 +92,7 @@ resource "google_cloud_run_v2_job" "countries" {
       }
     }
   }
-  depends_on = [google_project_service.api, google_project_iam_member.block]
+  depends_on = [google_project_service.api, google_project_iam_member.block, google_project_iam_custom_role.block]
 }
 
 resource "google_cloud_run_v2_job_iam_member" "invoker" {
@@ -96,7 +100,7 @@ resource "google_cloud_run_v2_job_iam_member" "invoker" {
   name     = google_cloud_run_v2_job.countries[0].name
   location = local.region
   role     = "roles/run.invoker"
-  member   = "serviceAccount:${google_service_account.countries[0].email}"
+  member   = "serviceAccount:${local.cb_sa}"
 }
 
 resource "google_cloud_scheduler_job" "countries" {
@@ -109,7 +113,7 @@ resource "google_cloud_scheduler_job" "countries" {
     http_method = "POST"
     uri         = "https://run.googleapis.com/v2/projects/${var.project}/locations/${local.region}/jobs/${local.cb_name}:run"
     oauth_token {
-      service_account_email = google_service_account.countries[0].email
+      service_account_email = local.cb_sa
     }
   }
   depends_on = [google_cloud_run_v2_job_iam_member.invoker]

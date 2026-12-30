@@ -1,19 +1,20 @@
 locals {
   region   = regex("^(.*)-[a-z]$", var.zone)[0]
   alert_to = var.alert_email != "" ? var.alert_email : (var.email == "internal" ? "" : var.email)
-  sa_email = google_service_account.vault.email
+  sa_email = var.service_account != "" ? var.service_account : google_service_account.vault[0].email
   apis = concat(["compute.googleapis.com", "iam.googleapis.com", "secretmanager.googleapis.com"],
     var.uptime_check && local.alert_to != "" ? ["monitoring.googleapis.com"] : [],
   length(var.countries) > 0 ? ["run.googleapis.com", "cloudscheduler.googleapis.com"] : [])
 }
 
 resource "google_project_service" "api" {
-  for_each           = toset(local.apis)
+  for_each           = toset(var.manage_apis ? local.apis : [])
   service            = each.value
   disable_on_destroy = false
 }
 
 resource "google_service_account" "vault" {
+  count        = var.service_account == "" ? 1 : 0
   account_id   = "bwgc-vault"
   display_name = "bitwarden_gcloud vault (no project roles)"
   depends_on   = [google_project_service.api]

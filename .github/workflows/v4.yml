@@ -46,6 +46,10 @@ on:
         description: Instead of testing, delete what these runs left in bwgc-e2e (their ids, space-separated)
         type: string
         default: ""
+      terraform:
+        description: Fresh install with v4/terraform instead of bwgc.sh install (with gce, fresh only, no acme)
+        type: boolean
+        default: false
       vm_image:
         description: Also push this build, signed, as NAME:24h for a long-running test VM (ttl.sh/bwgc-v4-vm-<16+ random chars>)
         type: string
@@ -213,6 +217,16 @@ jobs:
         with:
           install_components: beta
 
+      - name: Terraform
+        if: inputs.terraform
+        run: |
+          set -eu
+          v=1.17.3
+          curl -fsSLo "$RUNNER_TEMP/tf.zip" "https://releases.hashicorp.com/terraform/$v/terraform_${v}_linux_amd64.zip"
+          echo "c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510  $RUNNER_TEMP/tf.zip" | sha256sum -c
+          unzip -q -d "$RUNNER_TEMP/tf" "$RUNNER_TEMP/tf.zip"
+          echo "$RUNNER_TEMP/tf" >> "$GITHUB_PATH"
+
       - name: Test on Google Cloud
         env:
           IMAGES: ${{ needs.test.outputs.images }}
@@ -226,6 +240,7 @@ jobs:
           PEEK: ${{ inputs.peek }}
           SB_OFF: ${{ inputs.secure_boot_off }}
           WEEK: ${{ inputs.week && needs.test.outputs.vm || '' }}
+          TF: ${{ inputs.terraform }}
         run: |
           set -eu
           for id in $CLEANUP; do
@@ -259,6 +274,7 @@ jobs:
           elif [ "$SCENARIO" != both ]; then set -- "$@" --only "$SCENARIO"; fi
           [ -z "$ACME" ] || set -- "$@" --acme "$ACME" --acme-email "e2e@north.men"
           [ -z "$WEEK" ] || set -- "$@" --week "$WEEK"
+          [ "$TF" != true ] || set -- "$@" --terraform
           v4/tests/gce/v4-gce-test.sh "$@"
 
       - name: Instance logs

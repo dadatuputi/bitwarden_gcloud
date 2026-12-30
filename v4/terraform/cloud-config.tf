@@ -16,9 +16,9 @@ locals {
     DOMAIN                = var.domain
     EMAIL                 = var.email
     ACME_CA               = var.acme_ca
-    BWGC_IMAGE            = "${local.bwgc_repo}:${local.bwgc_tag}"
+    BWGC_IMAGE            = local.bwgc_follow
     BWGC_INITIAL          = local.bwgc_initial
-    BWGC_SIGNER           = local.bwgc_signer
+    BWGC_SIGNER           = local.bwgc_signer_re
     COSIGN_IMAGE          = local.cosign_image
     VW_IMAGE              = var.vaultwarden_image
     VW_INITIAL            = var.vaultwarden_initial
