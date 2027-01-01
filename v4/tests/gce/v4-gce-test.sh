@@ -401,6 +401,7 @@ fresh() {
 	if [ "$TF" -eq 1 ]; then
 		must "terraform init" tf_init
 		must "terraform apply" tf_apply '[]'
+		must "the vault answers (terraform apply returns before the first boot ends)" wait_for "the vault" 900 alive4 "$(ip_of "$I")"
 	else
 		must "bwgc.sh install" B install --name "$I" --disk-name "$I-data" --domain "$DOMAIN" $tls \
 			--vaultwarden-digest "$VW_OLD" $COMMON
