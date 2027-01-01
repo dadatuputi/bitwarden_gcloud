@@ -26,10 +26,6 @@
 #                     onto an older Vaultwarden and VMIMAGE (NAME@sha256:...,
 #                     following NAME:24h, re-pushed daily); v3 is deleted and
 #                     the rest kept
-#   --terraform       the fresh install, and its country changes, through
-#                     v4/terraform instead of bwgc.sh (needs terraform,
-#                     --instance-sa and --countries-sa; no --acme); ends with
-#                     a drift check and terraform destroy
 #   --cleanup-only ID delete what the run with that id created
 #
 # Every resource is named bwgctest-v4-<id>... and labelled bwgctest=<id>, and
@@ -47,7 +43,7 @@ V4=$ROOT/v4
 REPO=dadatuputi/bitwarden_gcloud
 BRANCH=v4
 VW_OLD=ghcr.io/dani-garcia/vaultwarden@sha256:bbe684a02d6b0db54256ff88eac9754f4519284a7b26314afc241fd7d0918191
-PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' CB_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL='' OLD='' WEEK='' TF=0
+PROJECT='' ZONE='' ACCOUNT='' INSTANCE_SA='' CB_SA='' IMAGES='' ONLY='' KEEP=0 CLEAN_ID='' ACME='' ACME_EMAIL='' OLD='' WEEK=''
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -63,7 +59,6 @@ while [ $# -gt 0 ]; do
 	--acme-email) ACME_EMAIL=$2; shift 2 ;;
 	--old) OLD=$2; shift 2 ;;
 	--week) WEEK=$2; shift 2 ;;
-	--terraform) TF=1; shift ;;
 	--cleanup-only) CLEAN_ID=$2; shift 2 ;;
 	-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -76,12 +71,6 @@ case "$ZONE" in us-central1-*) echo "pick a zone outside us-central1; the produc
 case "$ONLY" in ""|fresh|migrate) ;; *) echo "--only takes fresh or migrate" >&2; exit 2 ;; esac
 case "$WEEK" in ""|ttl.sh/bwgc-v4-vm-*@sha256:*) ;; *) echo "--week takes ttl.sh/bwgc-v4-vm-NAME@sha256:DIGEST" >&2; exit 2 ;; esac
 [ -z "$WEEK" ] || { [ "$OLD" = v3.3.0 ] && [ -n "$ACME" ]; } || { echo "--week needs --old v3.3.0 and --acme" >&2; exit 2; }
-if [ "$TF" -eq 1 ]; then
-	[ -n "$INSTANCE_SA" ] && [ -n "$CB_SA" ] && [ -z "$ACME" ] && [ -z "$OLD" ] && [ "$ONLY" != migrate ] \
-		|| { echo "--terraform needs --instance-sa and --countries-sa, and runs the fresh scenario without --acme" >&2; exit 2; }
-	command -v terraform >/dev/null || { echo "--terraform needs terraform" >&2; exit 2; }
-	ONLY=fresh
-fi
 REGION=${ZONE%-*}
 # kind: ref, the Vaultwarden image it starts on (- keeps the file's), data
 # disk (1: utilities/migrate-to-data-disk.sh first), tunnel overlay
@@ -336,61 +325,6 @@ issuer_of() { openssl s_client -connect "$2:443" -servername "$1" </dev/null 2>/
 staging_cert() { issuer_of "$1" "$2" | grep -q STAGING; }
 real_cert() { issuer_of "$1" "$2" | grep "Let's Encrypt" | grep -vq STAGING; }
 
-# The install as Terraform makes it, from a copy of v4 with local state; the
-# test's own names, accounts and images, and nothing kept from destroy.
-TFD=$WORK/v4/terraform
-CBY="bwgc.sh countries"
-[ "$TF" -eq 0 ] || CBY="terraform apply with countries"
-tf() {
-	GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token --account "$ACCOUNT") \
-		terraform -chdir="$TFD" "$@" -input=false >>"$WORK/tf.log" 2>&1 || { tail -40 "$WORK/tf.log"; return 1; }
-}
-tf_init() {
-	cp -R "$V4" "$WORK/v4" && rm -rf "$TFD/.terraform" "$TFD"/*.tfstate*
-	cat > "$TFD/test_override.tf" <<'EOF'
-terraform {
-  backend "local" {}
-}
-resource "google_storage_bucket" "backups" {
-  force_destroy = true
-  lifecycle {
-    prevent_destroy = false
-  }
-}
-resource "google_compute_disk" "data" {
-  lifecycle {
-    prevent_destroy = false
-  }
-}
-EOF
-	export TF_VAR_project="$PROJECT" TF_VAR_zone="$ZONE" TF_VAR_name="$P-fresh" TF_VAR_tag="$P" TF_VAR_domain="$DOMAIN" \
-		TF_VAR_email=internal TF_VAR_service_account="$SA_EMAIL" TF_VAR_countries_service_account="$CB_EMAIL" \
-		TF_VAR_manage_apis=false TF_VAR_manage_roles=false TF_VAR_backup_bucket="$BUCKET" TF_VAR_bucket_retention_days=0 \
-		TF_VAR_labels="{bwgctest = \"$ID\"}" TF_VAR_bwgc_image="$TAGBASE:a-24h" TF_VAR_bwgc_initial="$A" \
-		TF_VAR_bwgc_signer="$SIGNER" TF_VAR_vaultwarden_initial="$VW_OLD" TF_VAR_vaultwarden_delay_days=0
-	tf init
-}
-tf_apply() { TF_VAR_countries=$1 tf apply -auto-approve; } # tf_apply '["cn"]'
-cset() { # cset cn|cn,ru|off: the country block, by bwgc.sh or Terraform
-	if [ "$TF" -eq 0 ]; then B countries --instance "$I" "$1"; return; fi
-	case "$1" in off) tf_apply '[]' ;; *) tf_apply "[\"$(printf '%s' "$1" | sed 's/,/","/g')\"]" ;; esac
-}
-tf_end() {
-	say "Terraform: drift and destroy"
-	rc=0; tf plan -detailed-exitcode || rc=$?
-	expect "$rc" 0 "terraform plan finds nothing to change after the test"
-	must "terraform destroy" tf destroy -auto-approve
-	left=$(
-		g compute instances list --filter="name~^$P" --format='value(name)'
-		g compute disks list --filter="name~^$P" --format='value(name)'
-		g compute addresses list --filter="name~^$P" --format='value(name)'
-		g compute firewall-rules list --filter="name~^$P" --format='value(name)'
-		g secrets list --format='value(name.basename())' | grep "^$P" || true
-		g storage buckets list --format='value(name)' --filter="name=$BUCKET"
-	)
-	expect "$(printf '%s\n' "$left" | grep . | tr '\n' ' ' || true)" "" "terraform destroy leaves nothing behind"
-}
-
 # =================================================================================
 fresh() {
 	I=$P-fresh
@@ -398,14 +332,8 @@ fresh() {
 	tls="--email internal"
 	if [ -n "$ACME" ]; then DOMAIN=$ACME; tls="--email $ACME_EMAIL --acme-ca $STAGING"; fi
 	# shellcheck disable=SC2086
-	if [ "$TF" -eq 1 ]; then
-		must "terraform init" tf_init
-		must "terraform apply" tf_apply '[]'
-		must "the vault answers (terraform apply returns before the first boot ends)" wait_for "the vault" 900 alive4 "$(ip_of "$I")"
-	else
-		must "bwgc.sh install" B install --name "$I" --disk-name "$I-data" --domain "$DOMAIN" $tls \
-			--vaultwarden-digest "$VW_OLD" $COMMON
-	fi
+	must "bwgc.sh install" B install --name "$I" --disk-name "$I-data" --domain "$DOMAIN" $tls \
+		--vaultwarden-digest "$VW_OLD" $COMMON
 	IP=$(ip_of "$I")
 	if [ -n "$ACME" ]; then
 		if [ -n "${CF_DNS_TOKEN:-}" ] && [ -n "${CF_ZONE_ID:-}" ]; then
@@ -612,7 +540,7 @@ EOF
 	say "Country block in VPC firewall rules"
 	today=$(date -u +%F)
 	desc() { g compute firewall-rules describe "$1" --format='value(description)' 2>/dev/null || true; }
-	try "$CBY blocks CN, a long list" cset cn || true
+	try "bwgc.sh countries blocks CN, a long list" B countries --instance "$I" cn || true
 	n=$(g compute firewall-rules list --filter="name~^$P-block-cn-" --format='value(sourceRanges.list())' | tr ',;' '\n\n' | grep -c . || true)
 	if [ "$n" -gt 4000 ]; then pass "  CN's $n ranges, over several rules"; else fail "  CN's ranges, over several rules" "got $n"; fi
 	expect_in "$(desc "$P-block-cn-1")" "bwgc cn ranges=$n checked=$today" "  and the first CN rule carries its status line"
@@ -636,12 +564,12 @@ EOF
 	here=$(curl -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^loc=//p' | tr A-Z a-z)
 	if [ -z "$here" ]; then
 		fail "this machine's country" "the Cloudflare trace gave none"
-	elif try "$CBY adds this machine's country ($here)" cset "$here,cn"; then
+	elif try "bwgc.sh countries adds this machine's country ($here)" B countries --instance "$I" "$here,cn"; then
 		expect_in "$(g compute firewall-rules list --filter="name~^$P-block-$here-" --format='value(name)')" "$P-block-$here-1" "  as deny rules named for the country"
 		try "HTTPS from a blocked country gets no answer" wait_for "HTTPS from here to be dropped" 180 blocked4 "$IP" || true
 		expect "$(code "http://$DOMAIN/" --resolve "$DOMAIN:80:$IP")" 308 "port 80 still answers, for Let's Encrypt"
 	fi
-	try "$CBY off" cset off || true
+	try "bwgc.sh countries off" B countries --instance "$I" off || true
 	expect "$(g compute firewall-rules list --filter="name~^$P-block-" --format='value(name)')" "" "  which removes every block rule"
 	expect "$(g run jobs list --region "$REGION" --format='value(metadata.name)' | grep "^$P" || true)" "" "  and the refresh job"
 	expect "$(g scheduler jobs list --location "$REGION" --format='value(name.basename())' | grep "^$P" || true)" "" "  and its schedule"
@@ -807,7 +735,7 @@ week() {
 }
 
 case "$ONLY" in
-fresh) fresh; [ "$TF" -eq 0 ] || tf_end ;;
+fresh) fresh ;;
 migrate) migrate ;;
 *) fresh; migrate ;;
 esac
